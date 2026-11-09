@@ -1,0 +1,105 @@
+{
+  "_source": "Design system tokens.json v1, theme 'light'. Token names are kept verbatim; UiTheme fields are the same names in snake_case.",
+  "id": "light",
+  "color": {
+    "surface-app": "#f3f4f7",
+    "surface-titlebar": "#f7f8fa",
+    "surface-chrome": "#ffffff",
+    "surface-card": "#ffffff",
+    "surface-raised": "#f3f4f7",
+    "surface-inset": "#f1f2f6",
+    "surface-strip": "#f7f8fa",
+    "surface-hover": "rgba(15,20,30,0.06)",
+    "surface-tabs": "#eef0f4",
+    "border-subtle": "rgba(15,20,30,0.08)",
+    "border-strong": "rgba(15,20,30,0.2)",
+    "text-primary": "#14171f",
+    "text-secondary": "#3a4152",
+    "text-muted": "#5f6778",
+    "text-disabled": "#9aa1b0",
+    "accent": "#ffa63d",
+    "accent-text": "#9a5200",
+    "accent-tint": "rgba(255,166,61,0.18)",
+    "on-accent": "#1a1203",
+    "group-verse": "#2f7df0",
+    "group-verse-bar": "rgba(47,125,240,0.14)",
+    "group-verse-text": "#1f5fbf",
+    "group-chorus": "#e6396f",
+    "group-chorus-bar": "rgba(230,57,111,0.14)",
+    "group-chorus-text": "#b81f57",
+    "group-tag": "#eb5e36",
+    "group-tag-bar": "rgba(235,94,54,0.14)",
+    "group-tag-text": "#bb3f17",
+    "group-bridge": "#8b4df0",
+    "group-bridge-bar": "rgba(139,77,240,0.14)",
+    "group-bridge-text": "#6d28d9",
+    "group-blank": "#5f6778",
+    "group-blank-bar": "rgba(95,103,120,0.14)",
+    "group-blank-text": "#4a5263",
+    "status-live": "#e5384a",
+    "status-ok": "#16b97c",
+    "status-info": "#2f6fe0",
+    "section-preshow": "#1e8e55",
+    "section-music": "#2563eb",
+    "section-presentation": "#7c3aed",
+    "on-projection": "#ffffff",
+    "scrim": "rgba(10,13,18,0.65)",
+    "brand-start": "#ffb347",
+    "brand-end": "#ff7a3d",
+    "blue-start": "#6ab0ff",
+    "blue-end": "#3d7bff",
+    "on-blue": "#06122b",
+    "thumb-verse-start": "#1c2432",
+    "thumb-verse-end": "#12161e",
+    "thumb-chorus-start": "#28192a",
+    "thumb-chorus-end": "#15111a",
+    "thumb-tag-start": "#2a1c1b",
+    "thumb-tag-end": "#161112",
+    "thumb-bridge-start": "#21192f",
+    "thumb-bridge-end": "#130f1b",
+    "thumb-blank-start": "#25485a",
+    "thumb-blank-end": "#0a1b24"
+  },
+  "shadow": {
+    "shadow-card": {
+      "ring_width": 1,
+      "ring": "rgba(15,20,30,0.08)",
+      "drop": {
+        "y": 1,
+        "blur": 3,
+        "spread": 0,
+        "color": "rgba(15,20,30,0.06)"
+      }
+    },
+    "shadow-card-selected": {
+      "ring_width": 2,
+      "ring": "#ffa63d",
+      "drop": {
+        "y": 14,
+        "blur": 26,
+        "spread": -10,
+        "color": "rgba(15,20,30,0.4)"
+      }
+    },
+    "shadow-preview": {
+      "ring_width": 1,
+      "ring": "rgba(15,20,30,0.12)",
+      "drop": {
+        "y": 14,
+        "blur": 30,
+        "spread": -14,
+        "color": "rgba(15,20,30,0.45)"
+      }
+    },
+    "shadow-play": {
+      "ring_width": 0,
+      "ring": "rgba(0,0,0,0)",
+      "drop": {
+        "y": 8,
+        "blur": 18,
+        "spread": -6,
+        "color": "rgba(15,20,30,0.4)"
+      }
+    }
+  }
+}
