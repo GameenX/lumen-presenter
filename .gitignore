@@ -1,0 +1,35 @@
+# Rust build output (about 12 GB here)
+/target/
+
+# Installer / portable builds: regenerate with make-installer.ps1
+# (publish them as GitHub Releases instead of committing them)
+/dist/
+
+# Development screenshots (about 60 MB)
+/shots/
+
+# Portable-mode user data, if the app is run from the project folder
+/Lumen Data/
+
+# Local databases and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Tool and editor files
+.claude/
+graphify-out/
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS files
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Debug / profiling leftovers
+*.pdb
+*.profraw
