@@ -280,6 +280,8 @@ pub struct PresenterApp {
     show_focus: ShowFocus,
     /// The pane clicked last (highlighted; Delete acts on it).
     pane: Pane,
+    /// When/where the last secondary mouse release happened (see `raw_input_hook`).
+    last_secondary_release: Option<(Instant, egui::Pos2)>,
     /// Reflow preview: thumbnail width and the selected slide.
     reflow_zoom: f32,
     reflow_sel: Option<usize>,
@@ -451,6 +453,7 @@ impl PresenterApp {
             trans_picker: None,
             show_focus: ShowFocus::None,
             pane: Pane::None,
+            last_secondary_release: None,
             reflow_zoom: 180.0,
             reflow_sel: None,
             sel_item: None,
@@ -1174,6 +1177,31 @@ impl PresenterApp {
 }
 
 impl eframe::App for PresenterApp {
+    /// Some mice/drivers deliver every right-click twice (a second press + release about
+    /// one frame after the first release, at the same spot). The second click closed the
+    /// context menu the first one had just opened, so the menu only flashed. Drop a
+    /// secondary press/release that follows a secondary release within `DUP_MS`.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        const DUP_MS: u128 = 150;
+        const DUP_DIST: f32 = 6.0;
+        let now = Instant::now();
+        let mut dropping = false;
+        raw_input.events.retain(|e| {
+            let egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } = e else { return true };
+            if *pressed {
+                let dup = self.last_secondary_release.is_some_and(|(t, p)| now.duration_since(t).as_millis() < DUP_MS && p.distance(*pos) < DUP_DIST);
+                dropping = dup;
+                !dup
+            } else if dropping {
+                dropping = false;
+                false
+            } else {
+                self.last_secondary_release = Some((now, *pos));
+                true
+            }
+        });
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
