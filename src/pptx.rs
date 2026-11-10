@@ -10,7 +10,8 @@
 //! * [`to_presentation`] — every slide becomes a slide with positioned elements.
 //! * [`to_text_presentation`] — one plain text slide per PowerPoint slide.
 //!
-//! Old binary `.ppt` files are not supported (save them as .pptx first).
+//! Old binary `.ppt` files are handed to [`crate::ppt`]: converted to .pptx
+//! with an installed PowerPoint/LibreOffice, or read natively (text only).
 
 use crate::model::*;
 use quick_xml::events::Event;
@@ -28,8 +29,6 @@ pub enum PptxError {
     Zip(#[from] zip::result::ZipError),
     #[error("the file has no slides")]
     NoSlides,
-    #[error("old .ppt files are not supported; open it in PowerPoint and save as .pptx")]
-    OldFormat,
 }
 
 // ---------------------------------------------------------------------------
@@ -428,12 +427,37 @@ fn background_of(root: &Node, theme: &HashMap<String, [u8; 3]>) -> (Option<[u8; 
     (None, None)
 }
 
-/// Read a .pptx file.
-pub fn read_deck(path: &Path) -> Result<Deck, PptxError> {
+/// Read a PowerPoint file (.pptx, or an old binary .ppt).
+///
+/// For a .ppt, `text_only` decides the order of the two routes: the text
+/// import reads the file natively first (fast, no Office needed) and only
+/// converts when that finds nothing; the full import converts first (keeps
+/// layout and pictures) and falls back to the native text reader.
+pub fn read_deck(path: &Path, text_only: bool) -> Result<Deck, PptxError> {
     let bytes = std::fs::read(path)?;
-    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-        return Err(PptxError::OldFormat);
+    if bytes.starts_with(&crate::ppt::OLE_MAGIC) {
+        let convert = || -> Option<Deck> {
+            let pptx = crate::ppt::convert_to_pptx(path)?;
+            let deck = read_pptx_bytes(std::fs::read(&pptx).ok()?).ok();
+            if let Some(dir) = pptx.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            deck
+        };
+        let has_text = |d: &Deck| d.slides.iter().any(|s| !slide_text(s).trim().is_empty());
+        return if text_only {
+            match crate::ppt::read_native(&bytes) {
+                Ok(d) if has_text(&d) => Ok(d),
+                native => convert().map(Ok).unwrap_or(native),
+            }
+        } else {
+            convert().map(Ok).unwrap_or_else(|| crate::ppt::read_native(&bytes))
+        };
     }
+    read_pptx_bytes(bytes)
+}
+
+fn read_pptx_bytes(bytes: Vec<u8>) -> Result<Deck, PptxError> {
     let mut zip: Archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     let pres_xml = read_part(&mut zip, "ppt/presentation.xml").ok_or(PptxError::NoSlides)?;
     let pres = parse_xml(&pres_xml);
@@ -932,7 +956,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.pptx");
         std::fs::write(&path, sample_pptx()).unwrap();
-        let deck = read_deck(&path).unwrap();
+        let deck = read_deck(&path, false).unwrap();
         assert_eq!(deck.slides.len(), 2);
         assert_eq!(deck.slides[0].background, Some([0x10, 0x20, 0x30]));
         assert_eq!(deck.slides[0].shapes.len(), 2);

@@ -80,8 +80,13 @@ impl PresenterApp {
         let mut clicked: Option<usize> = None;
         let mut edit: Option<usize> = None;
         let mut action: Option<SlideAction> = None;
+        // Drag-and-drop re-ordering: the slide being dragged, where it would
+        // land (a position in the playing order) and whether a drag began.
+        let dragging = self.slide_drag;
+        let mut drag_start: Option<usize> = None;
+        let mut insert_at: Option<usize> = None;
         if self.pres_view != PresView::Grid {
-            self.list_views(ui, &pres, &order, grid_h, live_src, &mut clicked, &mut action);
+            self.list_views(ui, &pres, &order, grid_h, live_src, &mut clicked, &mut action, &mut drag_start, &mut insert_at);
         } else {
         egui::ScrollArea::vertical()
             .id_salt("grid")
@@ -94,12 +99,17 @@ impl PresenterApp {
                         ui.spacing_mut().item_spacing = vec2(gap, SPACE_3_5);
                         ui.horizontal_wrapped(|ui| {
                             let mut prev_group = String::new();
+                            let mut cells: Vec<Rect> = Vec::with_capacity(order.len());
                             for (pos, &i) in order.iter().enumerate() {
                                 let slide = &pres.slides[i];
                                 let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(tw, th + bar_h), Sense::click());
+                                    ui.allocate_exact_size(vec2(tw, th + bar_h), Sense::click_and_drag());
+                                cells.push(rect);
                                 let show_group = slide.group != prev_group;
                                 prev_group = slide.group.clone();
+                                if resp.drag_started() {
+                                    drag_start = Some(i);
+                                }
                                 if !ui.is_rect_visible(rect) {
                                     continue;
                                 }
@@ -179,6 +189,10 @@ impl PresenterApp {
                                 }
                                 // On screen: accent ring + shadow. Keyboard position: neutral ring.
                                 let ring = CornerRadius::same(RADIUS_LG as u8);
+                                if dragging == Some(i) {
+                                    // The slide being moved stays in place, faded.
+                                    p.rect_filled(rect, ring, t.surface_app.gamma_multiply(0.7));
+                                }
                                 if is_live {
                                     t.shadow_card_selected.paint_ring(p, rect, RADIUS_LG);
                                 } else if slides_focused && self.sel_slide == i {
@@ -225,9 +239,27 @@ impl PresenterApp {
                                     }
                                 });
                             }
+                            if dragging.is_some() {
+                                insert_at = drop_marker(ui, &cells, gap, SPACE_3_5);
+                            }
                         });
                     });
             });
+        }
+        if let Some(i) = drag_start {
+            self.slide_drag = Some(i);
+        }
+        if let Some(from) = self.slide_drag {
+            self.slide_drag_ghost(ui.ctx(), &pres, from, tw.min(180.0));
+            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if cancel {
+                self.slide_drag = None;
+            } else if !ui.input(|i| i.pointer.primary_down()) {
+                self.slide_drag = None;
+                if let Some(to) = insert_at.and_then(|k| reorder_target(&order, pres.slides.len(), from, k)) {
+                    action = Some(SlideAction::Reorder(from, to));
+                }
+            }
         }
         // Bottom bar (h-bottombar): add slide, transition, view and size.
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), ui.available_height().max(H_BOTTOMBAR)), Sense::hover());
@@ -295,8 +327,11 @@ impl PresenterApp {
         live_src: Option<(u64, usize)>,
         clicked: &mut Option<usize>,
         action: &mut Option<SlideAction>,
+        drag_start: &mut Option<usize>,
+        insert_at: &mut Option<usize>,
     ) {
         let t = theme();
+        let dragging = self.slide_drag;
         let slides_focused = self.show_focus == ShowFocus::Slides;
         let pid = pres.id;
         let cx = self.paint_ctx();
@@ -316,10 +351,15 @@ impl PresenterApp {
                         let w = ((avail - gap * (cols - 1.0)) / cols).max(120.0);
                         ui.spacing_mut().item_spacing = vec2(gap, SPACE_3_5);
                         ui.horizontal_wrapped(|ui| {
+                            let mut cells: Vec<Rect> = Vec::with_capacity(order.len());
                             for (pos, &i) in order.iter().enumerate() {
                                 let slide = &pres.slides[i];
                                 let text_h = 18.0 + 17.0 * slide.text.lines().count().max(2) as f32 * scale.min(1.3);
-                                let (rect, r) = ui.allocate_exact_size(vec2(w, text_h + 28.0), Sense::click());
+                                let (rect, r) = ui.allocate_exact_size(vec2(w, text_h + 28.0), Sense::click_and_drag());
+                                cells.push(rect);
+                                if r.drag_started() {
+                                    *drag_start = Some(i);
+                                }
                                 let p = ui.painter();
                                 let live = live_src == Some((pid, i)) && list_live_pos == Some(pos);
                                 let ring = CornerRadius::same(RADIUS_LG as u8);
@@ -338,6 +378,9 @@ impl PresenterApp {
                                 let body = Rect::from_min_max(rect.min + vec2(SPACE_3, SPACE_2), pos2(rect.max.x - SPACE_3, strip.min.y - SPACE_1));
                                 let g = p.layout(slide.text.clone(), ui::font(14.0 * scale.min(1.4), Weight::Medium), t.text_primary, body.width());
                                 p.with_clip_rect(body).galley(body.min, g, t.text_primary);
+                                if dragging == Some(i) {
+                                    p.rect_filled(rect, ring, t.surface_app.gamma_multiply(0.7));
+                                }
                                 if live {
                                     t.shadow_card_selected.paint_ring(p, rect, RADIUS_LG);
                                 } else if slides_focused && self.sel_slide == i {
@@ -355,16 +398,24 @@ impl PresenterApp {
                                     self.mode = Mode::Edit;
                                 }
                             }
+                            if dragging.is_some() {
+                                *insert_at = drop_marker(ui, &cells, gap, SPACE_3_5);
+                            }
                         });
                     });
                 }
                 PresView::Table | PresView::Grid => {
                     let row_h = (150.0 * scale).max(60.0);
                     let thumb_w = (row_h - 2.0 * SPACE_2) * 16.0 / 9.0;
+                    let mut rows: Vec<Rect> = Vec::with_capacity(order.len());
                     for (pos, &i) in order.iter().enumerate() {
                         let slide = &pres.slides[i];
                         let w = ui.available_width();
-                        let (rect, r) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+                        let (rect, r) = ui.allocate_exact_size(vec2(w, row_h), Sense::click_and_drag());
+                        rows.push(rect);
+                        if r.drag_started() {
+                            *drag_start = Some(i);
+                        }
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
@@ -403,6 +454,9 @@ impl PresenterApp {
                         let g = pc.layout(slide.text.clone(), ui::font(15.0, Weight::Medium), t.text_primary, text_area.width());
                         pc.galley(text_area.min + vec2(0.0, 20.0), g, t.text_primary);
                         p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.border_subtle));
+                        if dragging == Some(i) {
+                            p.rect_filled(rect, 0.0, t.surface_app.gamma_multiply(0.7));
+                        }
                         if r.clicked() {
                             *clicked = Some(pos);
                         }
@@ -419,13 +473,38 @@ impl PresenterApp {
                             }
                         });
                     }
+                    if dragging.is_some() {
+                        *insert_at = drop_marker_rows(ui, &rows);
+                    }
                 }
             }
         });
     }
 
+    /// Thumbnail of the dragged slide following the pointer.
+    fn slide_drag_ghost(&self, ctx: &egui::Context, pres: &Presentation, i: usize, w: f32) {
+        let (Some(q), Some(slide)) = (ctx.pointer_latest_pos(), pres.slides.get(i)) else {
+            return;
+        };
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let t = theme();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("slide_drag_ghost")));
+        let r = Rect::from_min_size(q + vec2(12.0, 10.0), vec2(w, w * 9.0 / 16.0));
+        t.shadow_card_selected.paint_drop(&p, r, RADIUS_MD);
+        let bg = slide.background.clone().or_else(|| pres.background.clone()).unwrap_or_else(|| self.lib.settings.default_background.clone());
+        compositor::paint_gradient_mesh(&p, r, &bg, 0.9, self.paint_ctx().time);
+        if let Some(ls) = self.live_slide_of(pres, i) {
+            compositor::paint_slide(&p.with_clip_rect(r), r, &ls, 0.9, 1.0, Vec2::ZERO);
+        }
+        p.rect_stroke(r, CornerRadius::same(RADIUS_MD as u8), Stroke::new(2.0, t.accent), StrokeKind::Outside);
+    }
+
     pub(super) fn apply_slide_action(&mut self, pid: u64, a: SlideAction) {
         let mut new_sel = None;
+        let reorder = match a {
+            SlideAction::Reorder(from, to) => Some((from, to)),
+            _ => None,
+        };
         self.mutate("", |lib| {
             let new_slide = lib.new_slide("New slide", "Slide");
             let dup_id = lib.new_id();
@@ -466,6 +545,13 @@ impl PresenterApp {
                         new_sel = Some(j as usize);
                     }
                 }
+                SlideAction::Reorder(from, to) => {
+                    if from < p.slides.len() && to < p.slides.len() && from != to {
+                        let s = p.slides.remove(from);
+                        p.slides.insert(to, s);
+                        new_sel = Some(to);
+                    }
+                }
                 SlideAction::Group(i, g) => {
                     if let Some(s) = p.slides.get_mut(i) {
                         s.group_color = group_color(&g);
@@ -476,6 +562,32 @@ impl PresenterApp {
         });
         if let Some(s) = new_sel {
             self.sel_slide = s;
+        }
+        // Slide indices shifted: keep the live slide pointing at the same slide.
+        if let Some((from, to)) = reorder.filter(|_| new_sel.is_some()) {
+            let remap = |k: usize| {
+                if k == from {
+                    to
+                } else if from < k && k <= to {
+                    k - 1
+                } else if to <= k && k < from {
+                    k + 1
+                } else {
+                    k
+                }
+            };
+            for ls in [self.live.slide.current.as_mut(), self.live.slide.previous.as_mut()].into_iter().flatten() {
+                if let Some((lp, li)) = ls.source.as_mut() {
+                    if *lp == pid {
+                        *li = remap(*li);
+                    }
+                }
+            }
+            if let Some(Some((lp, li))) = self.live.slide.current.as_ref().map(|s| s.source) {
+                if lp == pid {
+                    self.live_pos = self.lib.presentation(pid).and_then(|p| p.order().iter().position(|&i| i == li));
+                }
+            }
         }
         let len = self
             .lib
@@ -722,3 +834,116 @@ fn reflow_slides(parsed: &[(String, String)], old: &[Slide], mut make: impl FnMu
         .collect()
 }
 
+
+/// Where a dragged slide would land in the grid: a position in the playing
+/// order (0..=cells.len()). Paints the accent insertion line between cells.
+fn drop_marker(ui: &egui::Ui, cells: &[Rect], gap_x: f32, gap_y: f32) -> Option<usize> {
+    let q = ui.ctx().pointer_latest_pos()?;
+    let view = ui.clip_rect();
+    if !view.expand(gap_x).contains(q) || cells.is_empty() {
+        return None;
+    }
+    drag_autoscroll(ui, q, view);
+    // Row under the pointer (a row is the run of cells sharing a top edge).
+    let row_of = |r: &Rect| q.y >= r.min.y - gap_y * 0.5 && q.y <= r.max.y + gap_y * 0.5;
+    let (k, line_x, row) = match cells.iter().position(|r| row_of(r)) {
+        Some(first) => {
+            let top = cells[first].min.y;
+            let last = first + cells[first..].iter().take_while(|r| r.min.y == top).count() - 1;
+            match (first..=last).find(|&j| cells[j].center().x > q.x) {
+                Some(j) => (j, cells[j].min.x - gap_x * 0.5, cells[j]),
+                None => (last + 1, cells[last].max.x + gap_x * 0.5, cells[last]),
+            }
+        }
+        None if q.y < cells[0].min.y => (0, cells[0].min.x - gap_x * 0.5, cells[0]),
+        None if q.y > cells[cells.len() - 1].max.y => {
+            let r = cells[cells.len() - 1];
+            (cells.len(), r.max.x + gap_x * 0.5, r)
+        }
+        None => return None,
+    };
+    let p = ui.painter();
+    let c = theme().accent;
+    p.line_segment([pos2(line_x, row.min.y - 2.0), pos2(line_x, row.max.y + 2.0)], Stroke::new(3.0, c));
+    p.circle_filled(pos2(line_x, row.min.y - 2.0), 4.0, c);
+    p.circle_filled(pos2(line_x, row.max.y + 2.0), 4.0, c);
+    Some(k)
+}
+
+/// Table View: where a dragged slide would land among the rows, with a
+/// horizontal accent line between them.
+pub(super) fn drop_marker_rows(ui: &egui::Ui, rows: &[Rect]) -> Option<usize> {
+    let q = ui.ctx().pointer_latest_pos()?;
+    let view = ui.clip_rect();
+    if !view.expand(8.0).contains(q) || rows.is_empty() {
+        return None;
+    }
+    drag_autoscroll(ui, q, view);
+    let k = rows.iter().filter(|r| r.center().y < q.y).count();
+    let y = rows.get(k).map_or(rows[rows.len() - 1].max.y, |r| r.min.y);
+    let (x0, x1) = (rows[0].min.x + 4.0, rows[0].max.x - 4.0);
+    let p = ui.painter();
+    let c = theme().accent;
+    p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(3.0, c));
+    p.circle_filled(pos2(x0, y), 4.0, c);
+    p.circle_filled(pos2(x1, y), 4.0, c);
+    Some(k)
+}
+
+/// Scroll while a slide is held near the top or bottom edge of the view.
+fn drag_autoscroll(ui: &egui::Ui, q: egui::Pos2, view: Rect) {
+    let edge = 48.0;
+    let dy = if q.y < view.min.y + edge {
+        (view.min.y + edge - q.y).min(edge) * 0.4
+    } else if q.y > view.max.y - edge {
+        -(q.y - (view.max.y - edge)).min(edge) * 0.4
+    } else {
+        0.0
+    };
+    if dy != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, dy));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Index slide `from` must move to so it sits at position `k` of the
+/// playing order (before the slide shown there, or after the last one).
+/// None when the drop leaves it where it is.
+fn reorder_target(order: &[usize], len: usize, from: usize, k: usize) -> Option<usize> {
+    let before = match order.get(k) {
+        Some(&j) => j,
+        None => order.last().map_or(len, |&j| j + 1),
+    };
+    let to = if before > from { before - 1 } else { before };
+    (to != from && to < len).then_some(to)
+}
+
+#[cfg(test)]
+mod reorder_tests {
+    use super::reorder_target;
+
+    #[test]
+    fn master_order_drops_between_slides() {
+        let order: Vec<usize> = (0..5).collect();
+        // Slide 0 dropped between 2 and 3 (position 3) ends at index 2.
+        assert_eq!(reorder_target(&order, 5, 0, 3), Some(2));
+        // Slide 4 dropped between 0 and 1 ends at index 1.
+        assert_eq!(reorder_target(&order, 5, 4, 1), Some(1));
+        // Dropped at the very end / start.
+        assert_eq!(reorder_target(&order, 5, 1, 5), Some(4));
+        assert_eq!(reorder_target(&order, 5, 3, 0), Some(0));
+        // Dropped next to itself: no move.
+        assert_eq!(reorder_target(&order, 5, 2, 2), None);
+        assert_eq!(reorder_target(&order, 5, 2, 3), None);
+    }
+
+    #[test]
+    fn arrangement_order_uses_master_neighbour() {
+        // Arrangement shows slides 3,4 then 0,1.
+        let order = [3, 4, 0, 1];
+        // Slide 1 dropped before slide 0 (position 2) → master index 0.
+        assert_eq!(reorder_target(&order, 5, 1, 2), Some(0));
+        // Slide 3 dropped after the last shown (slide 1) → master index 2.
+        assert_eq!(reorder_target(&order, 5, 3, 4), Some(2));
+    }
+}

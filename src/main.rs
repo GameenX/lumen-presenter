@@ -22,6 +22,7 @@ mod model;
 mod ndi;
 mod samples;
 mod song_import;
+mod ppt;
 mod pptx;
 mod propresenter;
 mod store;

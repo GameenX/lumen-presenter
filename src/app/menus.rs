@@ -186,7 +186,7 @@ impl PresenterApp {
                 }
             }
             Duplicate if self.mode == Mode::Show && self.show_focus == ShowFocus::Items => {
-                if let Some(pid) = self.sel_pres {
+                if let Some(pid) = self.sel_pres.filter(|_| self.selected_header().is_none()) {
                     self.apply_lib_action(LibAction::Duplicate(pid));
                 }
             }
@@ -295,7 +295,13 @@ impl PresenterApp {
         let mut cmd: Option<Cmd> = None;
         let has_pres = self.sel_pres.is_some();
         let has_slide = self.sel_pres.and_then(|id| self.lib.presentation(id)).is_some_and(|p| !p.slides.is_empty());
-        egui::MenuBar::new().ui(ui, |ui| {
+        egui::MenuBar::new()
+            .style(|style: &mut egui::Style| {
+                egui::containers::menu::menu_style(style);
+                // Roomier hover/open highlight on the top-level buttons.
+                style.spacing.button_padding = egui::vec2(8.0, 3.0);
+            })
+            .ui(ui, |ui| {
             ui.menu_button("Lumen Presenter", |ui| {
                 item(ui, &mut cmd, Cmd::About, "About Lumen Presenter", "", true);
                 ui.separator();
@@ -470,6 +476,13 @@ impl PresenterApp {
         match self.show_focus {
             ShowFocus::Slides => self.delete_slide(),
             ShowFocus::Items => {
+                // A header: just take it out of the playlist.
+                if let Some((pl, i)) = self.selected_header() {
+                    self.apply_lib_action(LibAction::RemoveItem(pl, i));
+                    self.sel_item = None;
+                    self.notify("Header removed — Ctrl+Z to undo");
+                    return;
+                }
                 let Some(pid) = self.sel_pres else { return };
                 match (self.left_sel, self.sel_item) {
                     // In a playlist: remove it from the playlist (the song stays in the library).
@@ -670,7 +683,7 @@ impl PresenterApp {
 
     /// File → Import → PowerPoint (full or text only). Reads the file on a worker thread.
     pub(super) fn import_pptx(&mut self, text_only: bool) {
-        let Some(path) = rfd::FileDialog::new().add_filter("PowerPoint", &["pptx", "ppsx", "potx", "ppt"]).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("PowerPoint", &["pptx", "ppsx", "potx", "ppt", "pps", "pot"]).pick_file() else { return };
         self.start_pptx_import(path, text_only);
     }
 
@@ -678,7 +691,7 @@ impl PresenterApp {
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("PowerPoint").to_owned();
-            let result = crate::pptx::read_deck(&path).map_err(|e| e.to_string()).and_then(|deck| {
+            let result = crate::pptx::read_deck(&path, text_only).map_err(|e| e.to_string()).and_then(|deck| {
                 if text_only {
                     Ok((crate::pptx::to_text_presentation(&name, &deck), deck.slides.len()))
                 } else {

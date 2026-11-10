@@ -53,6 +53,8 @@ impl PresenterApp {
         let mut rename_mp: Option<(u64, String)> = None;
         let mut add_to_mp: Option<(u64, u64)> = None; // (playlist, media)
         let mut remove_from_mp: Option<(u64, u64)> = None;
+        let mut move_mp: Option<(u64, Option<u64>)> = None; // (playlist, new parent folder)
+        let mut fold_mp: Option<u64> = None; // folder to collapse / expand
         let mps: Vec<MediaPlaylist> = self.lib.media_playlists.clone();
         // After an undo the open playlist may be gone; fall back to Backgrounds.
         if let MediaCat::Playlist(pid) = self.media_cat {
@@ -74,12 +76,16 @@ impl PresenterApp {
             _ => Vec::new(),
         };
         let full = ui.available_rect_before_wrap();
-        let cat_w = 170.0;
+        // Two subpanels side by side: the playlist list (resizable, can be hidden) and the content.
+        let list_open = !self.lib.settings.media_list_hidden;
+        let max_list_w = (full.width() - 260.0).max(MEDIA_LIST_MIN_W);
+        let cat_w = if list_open { self.lib.settings.media_list_w.clamp(MEDIA_LIST_MIN_W, max_list_w) } else { 0.0 };
+        let mut toggle_list = false;
         let editor_w = if self.sel_media.is_some() { 300.0 } else { 0.0 };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             // Category column
-            ui.vertical(|ui| {
+            if list_open { ui.vertical(|ui| {
                 ui.set_width(cat_w);
                 ui.set_min_height(full.height());
                 let plus = widgets::section_header(ui, "Media", true);
@@ -103,73 +109,134 @@ impl PresenterApp {
                     }
                 }
                 let pointer_here = ui.ui_contains_pointer();
-                // User playlists: folders first-level, their playlists indented.
-                let roots = mps.iter().filter(|p| p.parent.is_none());
-                for root in roots {
-                    let mut rows = vec![(root, 0)];
-                    if root.folder {
-                        rows.extend(mps.iter().filter(|c| c.parent == Some(root.id)).map(|c| (c, 1)));
-                    }
-                    for (p, depth) in rows {
-                        let icon = if p.folder { Icon::Folder } else { Icon::List };
-                        let sel = if p.folder {
-                            self.media_folder_sel == Some(p.id)
-                        } else {
-                            self.media_cat == MediaCat::Playlist(p.id)
-                        };
-                        // In-place name box (Windows-style rename).
-                        if self.rename.editing(rename::MEDIA_PLAYLIST, p.id) {
-                            let r = widgets::Row::new(widgets::Lead::Icon(icon), "").tint(theme().group_bridge_bar).selected(true).editing(true).show(ui);
-                            let mut box_rect = widgets::Row::label_rect(widgets::Lead::Icon(icon), r.rect);
-                            box_rect.min.x += depth as f32 * 16.0;
-                            if let Some(name) = self.rename.edit_box(ui, box_rect, rename::MEDIA_PLAYLIST, p.id, ui::fonts::body()) {
-                                rename_mp = Some((p.id, name));
+                // User playlists scroll on their own, so adding playlists never grows the drawer.
+                let list_h = (full.max.y - ui.cursor().min.y).max(34.0);
+                let mut rows_bottom = ui.cursor().min.y;
+                let list = egui::ScrollArea::vertical()
+                    .id_salt("media_playlists")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        rows_bottom = ui.cursor().min.y;
+                        // User playlists: folders first-level, their playlists indented.
+                        let roots = mps.iter().filter(|p| p.parent.is_none());
+                        for root in roots {
+                            let mut rows = vec![(root, 0)];
+                            if root.folder && !root.collapsed {
+                                rows.extend(mps.iter().filter(|c| c.parent == Some(root.id)).map(|c| (c, 1)));
                             }
-                            continue;
-                        }
-                        let label = format!("{}{}", "    ".repeat(depth), p.name);
-                        let r = widgets::Row::new(widgets::Lead::Icon(icon), &label).tint(theme().group_bridge_bar).selected(sel).show(ui);
-                        if r.clicked() {
-                            // Second click on the selected row: rename after a pause.
-                            self.rename.row_clicked(ui, rename::MEDIA_PLAYLIST, p.id, &p.name, sel);
-                            if !sel {
-                                if p.folder {
-                                    self.media_folder_sel = Some(p.id);
+                            for (p, depth) in rows {
+                                let icon = if p.folder { Icon::Folder } else { Icon::List };
+                                let sel = if p.folder {
+                                    self.media_folder_sel == Some(p.id)
                                 } else {
-                                    self.media_cat = MediaCat::Playlist(p.id);
-                                    self.media_folder_sel = None;
+                                    self.media_cat == MediaCat::Playlist(p.id)
+                                };
+                                // In-place name box (Windows-style rename).
+                                if self.rename.editing(rename::MEDIA_PLAYLIST, p.id) {
+                                    let r = widgets::Row::new(widgets::Lead::Icon(icon), "").tint(theme().group_bridge_bar).selected(true).editing(true).show(ui);
+                                    let mut box_rect = widgets::Row::label_rect(widgets::Lead::Icon(icon), r.rect);
+                                    box_rect.min.x += depth as f32 * 16.0;
+                                    if let Some(name) = self.rename.edit_box(ui, box_rect, rename::MEDIA_PLAYLIST, p.id, ui::fonts::body()) {
+                                        rename_mp = Some((p.id, name));
+                                    }
+                                    continue;
                                 }
+                                let label = format!("{}{}", "    ".repeat(depth), p.name);
+                                // A playlist being dragged over this folder row lights it up.
+                                let dragged = egui::DragAndDrop::payload::<DragMediaPlaylist>(ui.ctx()).map(|d| d.0);
+                                let next = ui.available_rect_before_wrap();
+                                let over = p.folder
+                                    && dragged.is_some()
+                                    && ui.rect_contains_pointer(Rect::from_min_size(next.min, vec2(next.width(), 34.0)));
+                                let r = widgets::Row::new(widgets::Lead::Icon(icon), &label)
+                                    .tint(theme().group_bridge_bar)
+                                    .selected(sel)
+                                    .draggable(!p.folder)
+                                    .drop_target(over)
+                                    .show(ui);
+                                rows_bottom = r.rect.max.y;
+                                // Folders: a chevron on the right folds / unfolds their playlists.
+                                let mut toggle = false;
+                                if p.folder {
+                                    let chev = Rect::from_center_size(pos2(r.rect.max.x - SPACE_2_5 - 14.0, r.rect.center().y), vec2(22.0, 22.0));
+                                    let cr = ui.interact(chev, ui.scope_id().with(("mp_fold", p.id)), Sense::click());
+                                    if cr.hovered() {
+                                        ui.painter().rect_filled(chev, CornerRadius::same(RADIUS_SM as u8), theme().surface_hover);
+                                    }
+                                    let ic = if p.collapsed { Icon::ChevR } else { Icon::ChevD };
+                                    ui::icons::paint(ui.painter(), chev.shrink(4.0), ic, 14.0, theme().text_muted);
+                                    let cr = cr.on_hover_text(if p.collapsed { "Expand folder" } else { "Collapse folder" });
+                                    toggle = cr.clicked() || r.double_clicked();
+                                }
+                                if toggle {
+                                    fold_mp = Some(p.id);
+                                }
+                                if !p.folder {
+                                    r.dnd_set_drag_payload(DragMediaPlaylist(p.id));
+                                } else if let Some(d) = r.dnd_release_payload::<DragMediaPlaylist>() {
+                                    move_mp = Some((d.0, Some(p.id)));
+                                }
+                                if r.clicked() {
+                                    // Second click on the selected row: rename after a pause.
+                                    self.rename.row_clicked(ui, rename::MEDIA_PLAYLIST, p.id, &p.name, sel);
+                                    if !sel {
+                                        if p.folder {
+                                            self.media_folder_sel = Some(p.id);
+                                        } else {
+                                            self.media_cat = MediaCat::Playlist(p.id);
+                                            self.media_folder_sel = None;
+                                        }
+                                    }
+                                }
+                                if r.double_clicked() {
+                                    self.rename.row_double_clicked();
+                                }
+                                if sel && pointer_here {
+                                    self.rename.f2(ui, rename::MEDIA_PLAYLIST, p.id, &p.name);
+                                }
+                                r.context_menu(|ui| {
+                                    if ui.button("Rename").clicked() {
+                                        self.rename.start(rename::MEDIA_PLAYLIST, p.id, &p.name);
+                                        ui.close();
+                                    }
+                                    if p.folder && ui.button("New Playlist in Folder").clicked() {
+                                        new_mp = Some(false);
+                                        self.media_new_parent = Some(p.id);
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        del_mp = Some(p.id);
+                                        ui.close();
+                                    }
+                                });
                             }
                         }
-                        if r.double_clicked() {
-                            self.rename.row_double_clicked();
+                    });
+                // Empty space under the list: drop a playlist here to take it out of its folder.
+                if let Some(d) = egui::DragAndDrop::payload::<DragMediaPlaylist>(ui.ctx()) {
+                    let view = list.inner_rect;
+                    let rest = Rect::from_min_max(pos2(view.min.x, rows_bottom.max(view.min.y)), view.max);
+                    let in_folder = mps.iter().any(|p| p.id == d.0 && p.parent.is_some());
+                    if in_folder && rest.height() > 0.0 && ui.rect_contains_pointer(rest) {
+                        let r = Rect::from_min_size(rest.min, vec2(rest.width(), 34.0f32.min(rest.height()))).shrink2(vec2(SPACE_2_5, 1.0));
+                        ui.painter().rect_stroke(r, CornerRadius::same(RADIUS_MD as u8), egui::Stroke::new(1.5, theme().accent), egui::StrokeKind::Inside);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Move out of folder", ui::fonts::body(), theme().text_secondary);
+                        if ui.input(|i| i.pointer.any_released()) {
+                            egui::DragAndDrop::clear_payload(ui.ctx());
+                            move_mp = Some((d.0, None));
                         }
-                        if sel && pointer_here {
-                            self.rename.f2(ui, rename::MEDIA_PLAYLIST, p.id, &p.name);
-                        }
-                        r.context_menu(|ui| {
-                            if ui.button("Rename").clicked() {
-                                self.rename.start(rename::MEDIA_PLAYLIST, p.id, &p.name);
-                                ui.close();
-                            }
-                            if p.folder && ui.button("New Playlist in Folder").clicked() {
-                                new_mp = Some(false);
-                                self.media_new_parent = Some(p.id);
-                                ui.close();
-                            }
-                            if ui.button("Delete").clicked() {
-                                del_mp = Some(p.id);
-                                ui.close();
-                            }
-                        });
                     }
                 }
                 self.rename.tick(ui.ctx());
-            });
+            }); }
             // Thumbnails
             ui.vertical(|ui| {
                 let w = (full.width() - cat_w - editor_w).max(200.0);
                 ui.set_width(w);
+                // Fill the drawer's height even with the list hidden, or the
+                // resizable bottom panel shrinks back to the content on release.
+                ui.set_min_height(full.height());
                 let (head, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
                 widgets::left_edge(ui.painter(), Rect::from_min_size(head.min, vec2(w, full.height())));
                 let cat_name = match self.media_cat {
@@ -182,8 +249,14 @@ impl PresenterApp {
                         .map(|p| p.name.as_str())
                         .unwrap_or("Playlist"),
                 };
+                // Show / hide the playlist list subpanel.
+                let tb = Rect::from_center_size(head.left_center() + vec2(SPACE_2 + 13.0, 0.0), vec2(26.0, 26.0));
+                let tip = if list_open { "Hide media playlists" } else { "Show media playlists" };
+                if widgets::icon_button_at(ui, tb, "media_list_toggle", Icon::Cols, 16.0, tip, list_open).clicked() {
+                    toggle_list = true;
+                }
                 ui.painter().text(
-                    head.left_center() + vec2(SPACE_4, 0.0),
+                    pos2(tb.max.x + SPACE_2, head.center().y),
                     Align2::LEFT_CENTER,
                     cat_name,
                     ui::fonts::body_strong(),
@@ -199,8 +272,8 @@ impl PresenterApp {
                         .show(ui, |ui| {
                             ui.add_space(SPACE_3);
                             ui.spacing_mut().item_spacing = vec2(SPACE_4, SPACE_3_5);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_space(SPACE_4);
+                            // Side margin on every row of the grid, not just the first.
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(SPACE_4 as i8, 0)).show(ui, |ui| { ui.horizontal_wrapped(|ui| {
                                 let cat = self.media_cat;
                                 // A playlist keeps the order items were added in.
                                 let items: Vec<&MediaItem> = match cat {
@@ -306,7 +379,7 @@ impl PresenterApp {
                                         }
                                     });
                                 }
-                            });
+                            }); });
                         });
                 });
                 // Tool row
@@ -369,6 +442,62 @@ impl PresenterApp {
                 });
             }
         });
+        // Divider between the two subpanels: drag to resize the list.
+        let list_rect = Rect::from_min_max(full.min, pos2(full.min.x + cat_w, full.max.y));
+        let content_rect = Rect::from_min_max(pos2(full.min.x + cat_w, full.min.y), full.max);
+        if list_open {
+            let grip = Rect::from_center_size(pos2(list_rect.max.x, full.center().y), vec2(8.0, full.height()));
+            let r = ui.interact(grip, ui.scope_id().with("media_split"), Sense::click_and_drag());
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().vline(list_rect.max.x, full.y_range(), Stroke::new(2.0, with_alpha(theme().accent, 0.7)));
+            }
+            if r.dragged() {
+                let w = (cat_w + r.drag_delta().x).clamp(MEDIA_LIST_MIN_W, max_list_w);
+                if w != self.lib.settings.media_list_w {
+                    self.lib.settings.media_list_w = w;
+                    self.mark_dirty();
+                }
+            }
+            // Double-click the divider: back to the default width.
+            if r.double_clicked() {
+                self.lib.settings.media_list_w = 170.0;
+                self.mark_dirty();
+            }
+        }
+        if toggle_list {
+            // A view setting: saved, but not an undo step.
+            self.lib.settings.media_list_hidden = list_open;
+            self.mark_dirty();
+        }
+        if list_open {
+            self.focus_pane(ui, list_rect, Pane::MediaList);
+        }
+        self.focus_pane(ui, content_rect, Pane::Media);
+        if let Some(id) = fold_mp {
+            // A view state, not an edit: saved with the library but kept out of undo.
+            if let Some(p) = self.lib.media_playlists.iter_mut().find(|p| p.id == id) {
+                p.collapsed = !p.collapsed;
+                self.mark_dirty();
+            }
+        }
+        if let Some((id, parent)) = move_mp {
+            if mps.iter().any(|p| p.id == id && p.parent != parent) {
+                self.mutate("", |lib| {
+                    if let Some(p) = lib.media_playlists.iter_mut().find(|p| p.id == id) {
+                        p.parent = parent;
+                    }
+                    if let Some(f) = lib.media_playlists.iter_mut().find(|p| Some(p.id) == parent) {
+                        f.collapsed = false;
+                    }
+                });
+                if let Some(f) = parent {
+                    if let Some(name) = mps.iter().find(|p| p.id == f).map(|p| p.name.clone()) {
+                        self.notify(format!("Moved into \"{name}\""));
+                    }
+                }
+            }
+        }
         if let Some(folder) = new_mp {
             let parent = self.media_new_parent.take().filter(|_| !folder);
             let mut nid = 0;
@@ -386,7 +515,12 @@ impl PresenterApp {
                     folder,
                     parent,
                     items: Vec::new(),
+                    collapsed: false,
                 });
+                // A new playlist inside a folded folder stays visible.
+                if let Some(f) = l.media_playlists.iter_mut().find(|p| Some(p.id) == parent) {
+                    f.collapsed = false;
+                }
             });
             if !folder {
                 self.media_cat = MediaCat::Playlist(nid);
@@ -401,14 +535,7 @@ impl PresenterApp {
             });
         }
         if let Some(id) = del_mp {
-            self.mutate("", |l| {
-                l.media_playlists.retain(|p| p.id != id && p.parent != Some(id));
-            });
-            if let MediaCat::Playlist(cur) = self.media_cat {
-                if !self.lib.media_playlists.iter().any(|p| p.id == cur) {
-                    self.media_cat = MediaCat::Backgrounds;
-                }
-            }
+            self.delete_media_playlist(id);
         }
         if let Some((pl, mid)) = add_to_mp {
             self.mutate("", |l| {
@@ -460,6 +587,25 @@ impl PresenterApp {
 
     /// Add new media items (from the "+" menu, the file picker or a file drop).
     /// Inside an open media playlist they also join that playlist.
+    /// Delete a media playlist, or a folder together with its playlists.
+    pub(super) fn delete_media_playlist(&mut self, id: u64) {
+        let Some(name) = self.lib.media_playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()) else {
+            return;
+        };
+        self.mutate("", |l| {
+            l.media_playlists.retain(|p| p.id != id && p.parent != Some(id));
+        });
+        if let MediaCat::Playlist(cur) = self.media_cat {
+            if !self.lib.media_playlists.iter().any(|p| p.id == cur) {
+                self.media_cat = MediaCat::Backgrounds;
+            }
+        }
+        if self.media_folder_sel == Some(id) {
+            self.media_folder_sel = None;
+        }
+        self.notify(format!("Deleted \"{name}\" — Ctrl+Z to undo"));
+    }
+
     pub(super) fn add_media(&mut self, add: Vec<(String, Background)>) {
         if add.is_empty() {
             return;
@@ -1131,3 +1277,10 @@ pub(super) fn media_from_path(f: &std::path::Path) -> Option<(String, Background
         None
     }
 }
+
+/// Narrowest the media playlist list subpanel can be dragged.
+const MEDIA_LIST_MIN_W: f32 = 120.0;
+
+/// Drag-and-drop payload: a media playlist (by id) being moved into a folder.
+#[derive(Clone, Copy)]
+pub(super) struct DragMediaPlaylist(pub u64);

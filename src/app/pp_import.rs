@@ -313,7 +313,7 @@ impl PresenterApp {
                     .items
                     .iter()
                     .filter_map(|it| match it {
-                        PpItem::Header(h) => Some(PlaylistItem::Header(h.clone())),
+                        PpItem::Header(h) => Some(PlaylistItem::header(h.clone())),
                         PpItem::Presentation { name, stem } => by_stem
                             .get(&stem.to_lowercase())
                             .or_else(|| by_stem.get(&name.to_lowercase()))

@@ -143,9 +143,13 @@ enum LibAction {
     SelectPlaylist(u64),
     AddToPlaylist(u64, u64),
     Duplicate(u64),
+    /// Jump from a playlist item to its presentation in the library.
+    Locate(u64),
     Delete(u64),
     DeletePlaylist(u64),
     MoveItem(u64, usize, isize),
+    /// Playlist, from, index to land in front of (`usize::MAX`: the end).
+    MoveItemTo(u64, usize, usize),
     RemoveItem(u64, usize),
     AddHeader(u64),
     NewPlaylist,
@@ -197,6 +201,8 @@ enum SlideAction {
     Delete(usize),
     Toggle(usize),
     Move(usize, isize),
+    /// Drag-and-drop: move slide `from` so it ends at index `to`.
+    Reorder(usize, usize),
     Group(usize, String),
 }
 
@@ -218,6 +224,8 @@ pub struct PresenterApp {
     bin: BinTab,
     bin_open: bool,
     left_sel: LeftSel,
+    /// Presentation to scroll into view in the item list (set by "Locate in Library").
+    scroll_to_pres: Option<u64>,
     media_cat: MediaCat,
     /// Folder a pending "New Playlist" should be created in.
     media_new_parent: Option<u64>,
@@ -232,6 +240,8 @@ pub struct PresenterApp {
     theme_open: bool,
     theme_hover: Option<u64>,
     theme_anchor: egui::Pos2,
+    /// Colour palette open for a playlist header: (playlist, item index, anchor).
+    header_color_pick: Option<(u64, usize, egui::Pos2)>,
     theme_button: Rect,
     pres_view: PresView,
     edit_drag: bool,
@@ -296,6 +306,8 @@ pub struct PresenterApp {
     live_pos: Option<usize>,
     arr_open: bool,
     arr_drag: Option<ArrDrag>,
+    /// Slide (index) being dragged in the Show grid to re-order it.
+    slide_drag: Option<usize>,
     arr_rename: Option<(u64, u64, String)>,
     arr_manage: bool,
     ndi_selftest: Option<Instant>,
@@ -399,6 +411,7 @@ impl PresenterApp {
             left_sel: sel_playlist
                 .map(LeftSel::Playlist)
                 .unwrap_or(LeftSel::Folder(None)),
+            scroll_to_pres: None,
             media_cat: MediaCat::Backgrounds,
             media_new_parent: None,
             media_folder_sel: None,
@@ -409,6 +422,7 @@ impl PresenterApp {
             theme_open: false,
             theme_hover: None,
             theme_anchor: egui::pos2(60.0, 80.0),
+            header_color_pick: None,
             theme_button: Rect::NOTHING,
             pres_view: PresView::Grid,
             edit_drag: false,
@@ -464,6 +478,7 @@ impl PresenterApp {
             live_pos: None,
             arr_open: false,
             arr_drag: None,
+            slide_drag: None,
             arr_rename: None,
             arr_manage: false,
             ndi_selftest: None,
@@ -534,6 +549,7 @@ impl PresenterApp {
         app.pane = match std::env::var("LUMEN_PANE").unwrap_or_default().as_str() {
             "library" => Pane::Library,
             "media" => Pane::Media,
+            "medialist" => Pane::MediaList,
             "slides" => Pane::ShowSlides,
             "editslides" => Pane::EditSlides,
             "objects" => Pane::EditObjects,
@@ -1244,7 +1260,10 @@ impl eframe::App for PresenterApp {
                 .frame(side)
                 .show(ui, |ui| {
                     self.bin_panel(ui);
-                    self.focus_pane(ui, ui.max_rect(), Pane::Media);
+                    // The Media tab registers its two subpanels itself.
+                    if self.bin != BinTab::Media {
+                        self.focus_pane(ui, ui.max_rect(), Pane::Media);
+                    }
                 });
         }
         if !full_editor {

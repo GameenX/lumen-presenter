@@ -10,6 +10,7 @@ pub(super) const PLAYLIST: u8 = 2;
 pub(super) const MEDIA_PLAYLIST: u8 = 3;
 pub(super) const OBJECT: u8 = 4;
 pub(super) const SCREEN: u8 = 5;
+pub(super) const HEADER: u8 = 6;
 
 struct Editing {
     scope: u8,

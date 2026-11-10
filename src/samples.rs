@@ -132,12 +132,12 @@ pub fn library() -> Library {
         id: lib.new_id(),
         name: "Sunday Service".into(),
         items: vec![
-            PlaylistItem::Header("Pre-service".into()),
+            PlaylistItem::header("Pre-service"),
             PlaylistItem::Presentation(welcome.id),
-            PlaylistItem::Header("Worship".into()),
+            PlaylistItem::header("Worship"),
             PlaylistItem::Presentation(grace.id),
             PlaylistItem::Presentation(holy.id),
-            PlaylistItem::Header("Message".into()),
+            PlaylistItem::header("Message"),
             PlaylistItem::Presentation(sermon.id),
         ],
     };

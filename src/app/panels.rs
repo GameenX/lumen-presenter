@@ -297,9 +297,13 @@ impl PresenterApp {
             LeftSel::Playlist(id) => Some(id),
             _ => None,
         };
-        // Header rubrics take the three section colours in turn.
+        // Header rubrics without a colour of their own take the three section colours in turn.
         let section_colors = [t.section_preshow, t.section_music, t.section_presentation];
         let mut header_n = 0usize;
+        let dragging_header = egui::DragAndDrop::payload::<DragHeader>(ui.ctx()).filter(|d| Some(d.playlist) == playlist_id);
+        let mut row_rects: Vec<(usize, Rect)> = Vec::new();
+        let mut header_drop: Option<usize> = None;
+        let mut color_pick: Option<(usize, egui::Pos2)> = None;
         ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
             ui.set_min_height(list_h);
             egui::ScrollArea::vertical()
@@ -310,9 +314,57 @@ impl PresenterApp {
                     for (idx, item) in &items {
                         let r = match item {
                             PlaylistItem::Header(h) => {
-                                let color = section_colors[header_n % section_colors.len()];
+                                let color = h.color.map_or(section_colors[header_n % section_colors.len()], header_color);
                                 header_n += 1;
-                                widgets::group_header(ui, h, color)
+                                let Some((pl, i)) = playlist_id.zip(*idx) else {
+                                    widgets::group_header(ui, &h.name, color);
+                                    continue;
+                                };
+                                let sel = self.sel_item == Some(i) && self.show_focus == ShowFocus::Items;
+                                let editing = self.rename.editing(rename::HEADER, i as u64);
+                                let r = widgets::GroupHeader { title: &h.name, color, selected: sel || editing, editing, draggable: !editing }.show(ui);
+                                row_rects.push((i, r.rect));
+                                if editing {
+                                    let font = ui::fonts::section_label();
+                                    if let Some(n) = self.rename.edit_box(ui, widgets::GroupHeader::label_rect(r.rect), rename::HEADER, i as u64, font) {
+                                        renamed = Some((rename::HEADER, i as u64, n));
+                                    }
+                                    continue;
+                                }
+                                if r.drag_started() {
+                                    egui::DragAndDrop::set_payload(ui.ctx(), DragHeader { playlist: pl, index: i, name: h.name.clone() });
+                                }
+                                if r.clicked() {
+                                    self.rename.row_clicked(ui, rename::HEADER, i as u64, &h.name, sel);
+                                    picked_item = Some(Some(i));
+                                }
+                                if r.double_clicked() {
+                                    self.rename.row_double_clicked();
+                                }
+                                if sel && over_left {
+                                    self.rename.f2(ui, rename::HEADER, i as u64, &h.name);
+                                }
+                                r.context_menu(|ui| {
+                                    if ui.button("Rename").clicked() {
+                                        self.rename.start(rename::HEADER, i as u64, &h.name);
+                                        ui.close();
+                                    }
+                                    if ui.button("Change Color…").clicked() {
+                                        color_pick = Some((i, r.rect.left_bottom() + vec2(SPACE_4, 0.0)));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Move up").clicked() {
+                                        action = Some(LibAction::MoveItem(pl, i, -1));
+                                    }
+                                    if ui.button("Move down").clicked() {
+                                        action = Some(LibAction::MoveItem(pl, i, 1));
+                                    }
+                                    if ui.button("Remove from playlist").clicked() {
+                                        action = Some(LibAction::RemoveItem(pl, i));
+                                    }
+                                });
+                                continue;
                             }
                             PlaylistItem::Presentation(pid) => {
                                 let Some(p) = self.lib.presentation(*pid) else {
@@ -326,7 +378,14 @@ impl PresenterApp {
                                     .live(live)
                                     .draggable(true)
                                     .show(ui);
+                                if let Some(i) = idx {
+                                    row_rects.push((*i, r.rect));
+                                }
                                 r.dnd_set_drag_payload(DragPres(p.id));
+                                if self.scroll_to_pres == Some(p.id) {
+                                    r.scroll_to_me(Some(egui::Align::Center));
+                                    self.scroll_to_pres = None;
+                                }
                                 if r.clicked() {
                                     picked_item = Some(*idx);
                                     action = Some(LibAction::Select(p.id));
@@ -356,6 +415,13 @@ impl PresenterApp {
                                     }
                                 }
                             }
+                            if let (Some(pid), Some(_)) = (pid, playlist_id) {
+                                ui.separator();
+                                if ui.button("Locate in Library").clicked() {
+                                    action = Some(LibAction::Locate(pid));
+                                    ui.close();
+                                }
+                            }
                             if let Some(pid) = pid {
                                 ui.separator();
                                 if ui.button("Duplicate").clicked() {
@@ -366,6 +432,13 @@ impl PresenterApp {
                                 }
                             }
                         });
+                    }
+                    // A header held over the list: accent line where it would land.
+                    if dragging_header.is_some() {
+                        let rects: Vec<Rect> = row_rects.iter().map(|r| r.1).collect();
+                        if let Some(k) = super::slides::drop_marker_rows(ui, &rects) {
+                            header_drop = Some(row_rects.get(k).map_or(usize::MAX, |r| r.0));
+                        }
                     }
                     if let Some(pl) = playlist_id {
                         ui.add_space(SPACE_2);
@@ -403,12 +476,31 @@ impl PresenterApp {
             self.focus_filter = false;
         }
         if let Some(item) = picked_item {
-            // A song / presentation row now has the focus (not its slides).
+            // A song / presentation row (or a header) now has the focus (not its slides).
             self.sel_item = item;
             self.show_focus = ShowFocus::Items;
         }
+        if let (Some(d), Some(to)) = (&dragging_header, header_drop) {
+            if ui.input(|i| i.pointer.any_released()) {
+                action = Some(LibAction::MoveItemTo(d.playlist, d.index, to));
+                egui::DragAndDrop::clear_payload(ui.ctx());
+            }
+        }
+        if let (Some(pl), Some((i, at))) = (playlist_id, color_pick) {
+            self.header_color_pick = Some((pl, i, at));
+        }
+        self.header_color_popup(ui.ctx());
         self.rename.tick(ui.ctx());
         match renamed {
+            Some((rename::HEADER, i, name)) => {
+                if let Some(pl) = playlist_id {
+                    self.mutate("", |lib| {
+                        if let Some(PlaylistItem::Header(h)) = lib.playlists.iter_mut().find(|p| p.id == pl).and_then(|p| p.items.get_mut(i as usize)) {
+                            h.name = name;
+                        }
+                    });
+                }
+            }
             Some((rename::PLAYLIST, id, name)) => self.mutate("", |lib| {
                 if let Some(p) = lib.playlists.iter_mut().find(|p| p.id == id) {
                     p.name = name;
@@ -432,19 +524,104 @@ impl PresenterApp {
         }
     }
 
-    /// While a presentation is being dragged (from the library list or the
-    /// search popup), its name follows the pointer.
+    /// The header selected in the open playlist: (playlist, item index).
+    pub(super) fn selected_header(&self) -> Option<(u64, usize)> {
+        let (LeftSel::Playlist(pl), Some(i)) = (self.left_sel, self.sel_item) else { return None };
+        let p = self.lib.playlists.iter().find(|p| p.id == pl)?;
+        matches!(p.items.get(i), Some(PlaylistItem::Header(_))).then_some((pl, i))
+    }
+
+    /// "Change Color…" on a playlist header: a small palette under it.
+    fn header_color_popup(&mut self, ctx: &egui::Context) {
+        let Some((pl, i, at)) = self.header_color_pick else { return };
+        let current = match self.lib.playlists.iter().find(|p| p.id == pl).and_then(|p| p.items.get(i)) {
+            Some(PlaylistItem::Header(h)) => h.color,
+            _ => {
+                self.header_color_pick = None;
+                return;
+            }
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.header_color_pick = None;
+            return;
+        }
+        let t = theme();
+        let mut picked: Option<Option<HeaderColor>> = None;
+        const SW: f32 = 22.0;
+        const COLS: usize = 6;
+        let area = egui::Area::new(egui::Id::new("header_color_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ctx, |ui| {
+                widgets::popup_frame().inner_margin(SPACE_3).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_1_5, SPACE_1_5);
+                    ui.label(egui::RichText::new("HEADER COLOR").font(ui::fonts::section_label()).color(t.text_muted));
+                    // `None` first: back to the automatic section colour.
+                    let opts: Vec<Option<HeaderColor>> = std::iter::once(None).chain(HeaderColor::ALL.iter().copied().map(Some)).collect();
+                    for row in opts.chunks(COLS) {
+                        ui.horizontal(|ui| {
+                            for &c in row {
+                                let (rect, r) = ui.allocate_exact_size(vec2(SW, SW), Sense::click());
+                                let p = ui.painter();
+                                let center = rect.center();
+                                if c == current {
+                                    p.circle_stroke(center, SW * 0.5, Stroke::new(2.0, t.text_primary));
+                                } else if r.hovered() {
+                                    p.circle_stroke(center, SW * 0.5, Stroke::new(1.5, t.border_strong));
+                                }
+                                match c {
+                                    Some(c) => {
+                                        p.circle_filled(center, SW * 0.5 - 4.0, header_color(c));
+                                    }
+                                    None => {
+                                        // Automatic: a hollow ring with a slash.
+                                        let rad = SW * 0.5 - 4.5;
+                                        p.circle_stroke(center, rad, Stroke::new(1.5, t.text_muted));
+                                        let d = rad * std::f32::consts::FRAC_1_SQRT_2;
+                                        p.line_segment([center + vec2(-d, d), center + vec2(d, -d)], Stroke::new(1.5, t.text_muted));
+                                    }
+                                }
+                                let r = r.on_hover_text(c.map_or("Automatic", HeaderColor::label));
+                                if r.clicked() {
+                                    picked = Some(c);
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(c) = picked {
+            self.mutate("", |lib| {
+                if let Some(PlaylistItem::Header(h)) = lib.playlists.iter_mut().find(|p| p.id == pl).and_then(|p| p.items.get_mut(i)) {
+                    h.color = c;
+                }
+            });
+            self.header_color_pick = None;
+        } else if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() {
+            self.header_color_pick = None;
+        }
+    }
+
+    /// While a presentation (from the library list or the search popup), a
+    /// playlist header or a media playlist is being dragged, its name follows the pointer.
     pub(super) fn drag_ghost(&self, ctx: &egui::Context) {
-        let Some(d) = egui::DragAndDrop::payload::<DragPres>(ctx) else {
+        let name = if let Some(d) = egui::DragAndDrop::payload::<DragPres>(ctx) {
+            self.lib.presentation(d.0).map(|p| p.name.clone())
+        } else if let Some(d) = egui::DragAndDrop::payload::<DragHeader>(ctx) {
+            Some(d.name.to_uppercase())
+        } else if let Some(d) = egui::DragAndDrop::payload::<super::bin::DragMediaPlaylist>(ctx) {
+            self.lib.media_playlists.iter().find(|p| p.id == d.0).map(|p| p.name.clone())
+        } else {
             return;
         };
-        let (Some(pos), Some(p)) = (ctx.pointer_hover_pos(), self.lib.presentation(d.0)) else {
+        let (Some(pos), Some(name)) = (ctx.pointer_hover_pos(), name) else {
             return;
         };
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         let t = theme();
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_ghost")));
-        let g = painter.layout_no_wrap(p.name.clone(), ui::fonts::body(), t.text_primary);
+        let g = painter.layout_no_wrap(name, ui::fonts::body(), t.text_primary);
         let rect = Rect::from_min_size(pos + vec2(14.0, 10.0), g.size() + vec2(2.0 * SPACE_2_5, 2.0 * SPACE_1_5));
         painter.rect_filled(rect, CornerRadius::same(RADIUS_MD as u8), t.surface_hover);
         painter.rect_stroke(rect, CornerRadius::same(RADIUS_MD as u8), egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
@@ -459,6 +636,20 @@ impl PresenterApp {
                 if self.mode == Mode::Bible {
                     self.mode = Mode::Show;
                 }
+            }
+            LibAction::Locate(id) => {
+                let Some(p) = self.lib.presentation(id) else { return };
+                self.left_sel = if p.folder.is_empty() {
+                    LeftSel::Folder(Some(p.kind))
+                } else {
+                    LeftSel::Lib(pp_import::lib_key(&p.folder))
+                };
+                self.filter.clear();
+                self.sel_pres = Some(id);
+                self.sel_slide = 0;
+                self.sel_item = None;
+                self.show_focus = ShowFocus::Items;
+                self.scroll_to_pres = Some(id);
             }
             LibAction::SelectPlaylist(id) => {
                 self.sel_playlist = Some(id);
@@ -500,14 +691,43 @@ impl PresenterApp {
                     self.left_sel = LeftSel::Folder(None);
                 }
             }
-            LibAction::MoveItem(pl, i, d) => self.mutate("", |lib| {
-                if let Some(p) = lib.playlists.iter_mut().find(|p| p.id == pl) {
-                    let j = i as isize + d;
-                    if j >= 0 && (j as usize) < p.items.len() {
-                        p.items.swap(i, j as usize);
+            LibAction::MoveItem(pl, i, d) => {
+                let mut moved = None;
+                self.mutate("", |lib| {
+                    if let Some(p) = lib.playlists.iter_mut().find(|p| p.id == pl) {
+                        let j = i as isize + d;
+                        if j >= 0 && (j as usize) < p.items.len() {
+                            p.items.swap(i, j as usize);
+                            moved = Some(j as usize);
+                        }
                     }
+                });
+                // The selection follows the row it was on.
+                if moved.is_some() && self.sel_item == Some(i) {
+                    self.sel_item = moved;
                 }
-            }),
+            }
+            LibAction::MoveItemTo(pl, from, to) => {
+                // `to` is the index the item goes in front of (`usize::MAX`: the end).
+                let mut landed = None;
+                self.mutate("", |lib| {
+                    if let Some(p) = lib.playlists.iter_mut().find(|p| p.id == pl) {
+                        if from < p.items.len() {
+                            let to = to.min(p.items.len());
+                            let dest = if to > from { to - 1 } else { to };
+                            if dest != from {
+                                let it = p.items.remove(from);
+                                p.items.insert(dest, it);
+                            }
+                            landed = Some(dest);
+                        }
+                    }
+                });
+                if landed.is_some() {
+                    self.sel_item = landed;
+                    self.show_focus = ShowFocus::Items;
+                }
+            }
             LibAction::RemoveItem(pl, i) => self.mutate("", |lib| {
                 if let Some(p) = lib.playlists.iter_mut().find(|p| p.id == pl) {
                     if i < p.items.len() {
@@ -519,7 +739,7 @@ impl PresenterApp {
                 let h = std::mem::take(&mut self.new_header);
                 self.mutate("", |lib| {
                     if let Some(p) = lib.playlists.iter_mut().find(|p| p.id == pl) {
-                        p.items.push(PlaylistItem::Header(h.trim().to_owned()));
+                        p.items.push(PlaylistItem::header(h.trim()));
                     }
                 });
             }
@@ -928,11 +1148,37 @@ impl PresenterApp {
     }
 }
 
-/// The list icon for each kind of library item.
 /// Drag-and-drop payload: a presentation (by id) on its way into a playlist.
 #[derive(Clone, Copy)]
 pub(super) struct DragPres(pub u64);
 
+/// Drag-and-drop payload: a header being moved inside its playlist.
+#[derive(Clone)]
+pub(super) struct DragHeader {
+    pub playlist: u64,
+    pub index: usize,
+    pub name: String,
+}
+
+/// A header's picked colour in the current theme: the design system's accent hues.
+pub(super) fn header_color(c: HeaderColor) -> Color32 {
+    let t = theme();
+    match c {
+        HeaderColor::Orange => t.accent_text,
+        HeaderColor::Coral => t.group_tag_text,
+        HeaderColor::Red => t.status_live,
+        HeaderColor::Pink => t.group_chorus_text,
+        HeaderColor::Violet => t.section_presentation,
+        HeaderColor::Purple => t.group_bridge_text,
+        HeaderColor::Blue => t.section_music,
+        HeaderColor::Sky => t.group_verse_text,
+        HeaderColor::Green => t.section_preshow,
+        HeaderColor::Teal => t.status_ok,
+        HeaderColor::Gray => t.group_blank_text,
+    }
+}
+
+/// The list icon for each kind of library item.
 pub(super) fn kind_icon(kind: PresentationKind) -> Icon {
     match kind {
         PresentationKind::Song => Icon::Music,

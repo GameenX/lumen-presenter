@@ -252,13 +252,57 @@ pub fn section_header(ui: &mut Ui, title: &str, plus: bool) -> Response {
 
 /// Group rubric inside a list ("● WORSHIP"): 6px dot + label, both `color`.
 pub fn group_header(ui: &mut Ui, title: &str, color: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    let y = rect.center().y + 3.0;
-    p.circle_filled(pos2(rect.min.x + 21.0, y), 3.0, color);
-    let g = tracked(p, &title.to_uppercase(), fonts::section_label(), color, 0.06 * 11.0);
-    p.galley(pos2(rect.min.x + 18.0 + 6.0 + SPACE_2, y - g.size().y * 0.5), g, color);
-    resp
+    GroupHeader { title, color, selected: false, editing: false, draggable: false }.show(ui)
+}
+
+/// A playlist rubric the operator can select, drag and rename.
+pub struct GroupHeader<'a> {
+    pub title: &'a str,
+    pub color: Color32,
+    pub selected: bool,
+    /// Leave the label empty for a rename box (see `label_rect`).
+    pub editing: bool,
+    pub draggable: bool,
+}
+
+impl GroupHeader<'_> {
+    const H: f32 = 26.0;
+
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let t = theme();
+        let sense = if self.draggable { Sense::click_and_drag() } else { Sense::click() };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), Self::H), sense);
+        if !ui.is_rect_visible(rect) {
+            return resp;
+        }
+        let p = ui.painter();
+        let bg = Rect::from_min_max(pos2(rect.min.x + SPACE_2_5, rect.min.y + 1.0), pos2(rect.max.x - SPACE_2_5, rect.max.y - 1.0));
+        if self.selected {
+            p.rect_filled(bg, radius(RADIUS_MD), t.surface_hover);
+        } else if self.draggable && resp.hovered() {
+            p.rect_filled(bg, radius(RADIUS_MD), with_alpha(t.surface_hover, 0.5));
+        }
+        let y = Self::dot_y(rect);
+        p.circle_filled(pos2(rect.min.x + 21.0, y), 3.0, self.color);
+        if !self.editing {
+            let g = tracked(p, &self.title.to_uppercase(), fonts::section_label(), self.color, 0.06 * 11.0);
+            p.galley(pos2(rect.min.x + 18.0 + 6.0 + SPACE_2, y - g.size().y * 0.5), g, self.color);
+        }
+        if self.draggable {
+            focus_ring(ui, &resp, bg, RADIUS_MD);
+        }
+        resp
+    }
+
+    fn dot_y(rect: Rect) -> f32 {
+        rect.center().y + 3.0
+    }
+
+    /// Where the name sits inside a header's `rect` (for an in-place rename box).
+    pub fn label_rect(rect: Rect) -> Rect {
+        let x = rect.min.x + 18.0 + 6.0 + SPACE_2 - 4.0;
+        Rect::from_min_max(pos2(x, Self::dot_y(rect) - 11.0), pos2(rect.max.x - SPACE_2_5 - 2.0, Self::dot_y(rect) + 9.0))
+    }
 }
 
 // ---------------------------------------------------------------------------

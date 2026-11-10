@@ -10,8 +10,11 @@ pub(super) enum Pane {
     None,
     /// Libraries and playlists (left column).
     Library,
-    /// The media drawer (bottom bin).
+    /// The media drawer (bottom bin): its content (media thumbnails, or the
+    /// other bin tabs).
     Media,
+    /// The media drawer's playlist list subpanel (Media tab only).
+    MediaList,
     /// The live / preview column on the right.
     Live,
     /// Show view: the slides of the selected presentation.
@@ -39,7 +42,7 @@ impl Pane {
         match self {
             None => false,
             Library | Live => mode != Mode::Edit,
-            Media => bin_open && matches!(mode, Mode::Show | Mode::Reflow),
+            Media | MediaList => bin_open && matches!(mode, Mode::Show | Mode::Reflow),
             ShowSlides => mode == Mode::Show,
             EditSlides | EditObjects | EditCanvas | EditInspector => mode == Mode::Edit,
             BibleTranslations | BibleBooks | BibleChapters | BibleVerses | BibleOutput => mode == Mode::Bible,
@@ -85,14 +88,15 @@ impl PresenterApp {
             Pane::EditSlides => self.edit_focus_slides = true,
             Pane::EditObjects | Pane::EditCanvas => self.edit_focus_slides = false,
             Pane::ShowSlides => self.show_focus = ShowFocus::Slides,
-            Pane::Media => self.show_focus = ShowFocus::Media,
+            Pane::Media | Pane::MediaList => self.show_focus = ShowFocus::Media,
             _ => {}
         }
     }
 
     /// The active pane, if it is on screen in the current view.
     pub(super) fn active_pane(&self) -> Pane {
-        if self.pane.shown_in(self.mode, self.bin_open) { self.pane } else { Pane::None }
+        let list_gone = self.pane == Pane::MediaList && (self.bin != BinTab::Media || self.lib.settings.media_list_hidden);
+        if self.pane.shown_in(self.mode, self.bin_open) && !list_gone { self.pane } else { Pane::None }
     }
 
     /// Delete key: remove what is selected in the active pane.
@@ -104,6 +108,16 @@ impl PresenterApp {
                 }
             }
             Pane::Media => self.delete_in_bin(),
+            Pane::MediaList => {
+                // The selected folder, else the open media playlist.
+                let id = self.media_folder_sel.or(match self.media_cat {
+                    MediaCat::Playlist(id) => Some(id),
+                    _ => None,
+                });
+                if let Some(id) = id {
+                    self.delete_media_playlist(id);
+                }
+            }
             Pane::ShowSlides | Pane::EditSlides => self.delete_slide(),
             Pane::EditObjects | Pane::EditCanvas => self.delete_selected_element(),
             Pane::BibleTranslations => {

@@ -569,8 +569,93 @@ impl Default for Presentation {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum PlaylistItem {
-    Header(String),
+    Header(PlaylistHeader),
     Presentation(u64),
+}
+
+impl PlaylistItem {
+    pub fn header(name: impl Into<String>) -> Self {
+        Self::Header(PlaylistHeader { name: name.into(), color: None })
+    }
+}
+
+/// A section rubric inside a playlist ("Worship", "Message"…).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(from = "HeaderRepr")]
+pub struct PlaylistHeader {
+    pub name: String,
+    /// Picked by the operator; `None` takes the section colours in turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<HeaderColor>,
+}
+
+/// Libraries saved before headers had a colour store just the name.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HeaderRepr {
+    Name(String),
+    Full {
+        name: String,
+        #[serde(default)]
+        color: Option<HeaderColor>,
+    },
+}
+
+impl From<HeaderRepr> for PlaylistHeader {
+    fn from(r: HeaderRepr) -> Self {
+        match r {
+            HeaderRepr::Name(name) => Self { name, color: None },
+            HeaderRepr::Full { name, color } => Self { name, color },
+        }
+    }
+}
+
+/// Header palette: named, so each one follows the light / dark theme.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HeaderColor {
+    Orange,
+    Coral,
+    Red,
+    Pink,
+    Violet,
+    Purple,
+    Blue,
+    Sky,
+    Green,
+    Teal,
+    Gray,
+}
+
+impl HeaderColor {
+    pub const ALL: [Self; 11] = [
+        Self::Orange,
+        Self::Coral,
+        Self::Red,
+        Self::Pink,
+        Self::Violet,
+        Self::Purple,
+        Self::Blue,
+        Self::Sky,
+        Self::Green,
+        Self::Teal,
+        Self::Gray,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Orange => "Orange",
+            Self::Coral => "Coral",
+            Self::Red => "Red",
+            Self::Pink => "Pink",
+            Self::Violet => "Violet",
+            Self::Purple => "Purple",
+            Self::Blue => "Blue",
+            Self::Sky => "Sky",
+            Self::Green => "Green",
+            Self::Teal => "Teal",
+            Self::Gray => "Gray",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -614,6 +699,8 @@ pub struct MediaPlaylist {
     pub parent: Option<u64>,
     /// Ids of `MediaItem`s in this playlist.
     pub items: Vec<u64>,
+    /// Folders only: its playlists are hidden in the bin list.
+    pub collapsed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -796,6 +883,9 @@ pub struct Settings {
     pub continuous_playlist: bool,
     /// Screen whose picture the right-hand preview shows.
     pub preview_screen: u64,
+    /// Media drawer: width of the playlist list subpanel, and whether it is hidden.
+    pub media_list_w: f32,
+    pub media_list_hidden: bool,
     /// Interface theme: false = dark (default), true = light.
     pub ui_light: bool,
 }
@@ -1041,6 +1131,8 @@ impl Default for Settings {
             continuous_playlist: true,
             preview_screen: 1,
             ui_light: false,
+            media_list_w: 170.0,
+            media_list_hidden: false,
         }
     }
 }
@@ -1273,6 +1365,17 @@ pub fn to_reflow(p: &Presentation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_headers_load_old_and_new_format() {
+        let old: PlaylistItem = serde_json::from_str(r#"{"Header":"Worship"}"#).unwrap();
+        assert_eq!(old, PlaylistItem::header("Worship"));
+        let item = PlaylistItem::Header(PlaylistHeader { name: "Message".into(), color: Some(HeaderColor::Violet) });
+        let json = serde_json::to_string(&item).unwrap();
+        assert_eq!(serde_json::from_str::<PlaylistItem>(&json).unwrap(), item);
+        let plain = serde_json::to_string(&PlaylistItem::header("Intro")).unwrap();
+        assert_eq!(serde_json::from_str::<PlaylistItem>(&plain).unwrap(), PlaylistItem::header("Intro"));
+    }
 
     #[test]
     fn arrangement_order() {
