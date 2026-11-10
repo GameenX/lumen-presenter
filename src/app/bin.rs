@@ -611,7 +611,7 @@ impl PresenterApp {
             return;
         }
         let video_note = add.iter().find_map(|(_, bg)| match bg {
-            Background::Video { path } => crate::media::open_video(path).err(),
+            Background::Video { path } if !crate::media::video_supported() => crate::media::open_video(path).err(),
             _ => None,
         });
         if let Some(e) = video_note {

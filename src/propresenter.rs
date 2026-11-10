@@ -104,6 +104,13 @@ fn f64_of(f: &Field) -> Option<f64> {
     }
 }
 
+fn varint_of(f: &Field) -> Option<u64> {
+    match f.val {
+        Val::Varint(v) => Some(v),
+        _ => None,
+    }
+}
+
 fn f32_of(f: &Field) -> Option<f32> {
     match f.val {
         Val::F32(v) => Some(f32::from_bits(v)),
@@ -387,7 +394,12 @@ pub fn parse_rtf(src: &str) -> RtfText {
         }
     }
     out.font = out.font_num.or(Some(0)).and_then(|n| fonts.get(&n).cloned());
-    out.text = out.text.replace("\r\n", "\n").trim_matches(|c: char| c == '\n' || c == ' ').to_owned();
+    // Leading line breaks are part of the layout (e.g. a blank first line), so only
+    // trailing ones and surrounding spaces are dropped.
+    let text = out.text.replace("\r\n", "\n");
+    let text = text.trim_end_matches(|c: char| c == '\n' || c == ' ');
+    let lead = text.len() - text.trim_start_matches('\n').len();
+    out.text = format!("{}{}", &text[..lead], text[lead..].trim_start_matches(' '));
     out
 }
 
@@ -401,6 +413,86 @@ pub struct TextHit {
     pub rtf: RtfText,
     /// x, y, w, h in ProPresenter canvas pixels (None = not on the slide, e.g. notes).
     pub bounds: Option<[f64; 4]>,
+    /// Properties of the graphics element that holds the text (fill, caps…).
+    pub el: ElementProps,
+}
+
+/// Shape-level properties of a ProPresenter `Graphics.Element`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElementProps {
+    /// Element name as shown in ProPresenter's Objects list (may be empty).
+    pub name: String,
+    /// Enabled solid fill of the box, RGBA.
+    pub fill: Option<[u8; 4]>,
+    /// Element opacity 0..1.
+    pub opacity: Option<f32>,
+    /// `Text.Attributes.capitalization`: 0 none, 1 all caps, 2 small caps, 3 title, 4 start case.
+    pub caps: u8,
+    /// Image or video used as the element's fill (`Fill.media`).
+    pub media: Option<PpMedia>,
+    /// `Text.vertical_alignment`: 0 top, 1 middle, 2 bottom (None = not read).
+    pub valign: Option<u8>,
+}
+
+/// A media file referenced by a fill.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PpMedia {
+    /// Path as saved by ProPresenter (absolute on the computer that saved it).
+    pub path: String,
+    /// Path relative to the document's folder (e.g. "Assets/Fondo.jpg"), if given.
+    pub relative: Option<String>,
+    pub video: bool,
+}
+
+/// `Media { UUID uuid = 1; URL url = 2 { string absolute_string = 1; …;
+/// LocalRelativePath local = 4 { root = 1; string path = 2 } }; …; ImageType image = 5 | VideoType video = 6 }`.
+fn media_of(b: &[u8]) -> Option<PpMedia> {
+    let f = parse_msg(b)?;
+    let url = parse_msg(f.iter().find(|x| x.num == 2).and_then(bytes_of)?)?;
+    let mut path = direct_str(&url, 1)?.to_owned();
+    // "file:///C:/…" style URLs.
+    if let Some(rest) = path.strip_prefix("file://") {
+        path = percent_decode(rest.trim_start_matches('/'));
+        if !path.contains(':') {
+            path = format!("/{path}");
+        }
+    }
+    let relative = url.iter().find(|x| x.num == 4).and_then(bytes_of).and_then(parse_msg).and_then(|l| direct_str(&l, 2).map(str::to_owned));
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let video_ext = ["mp4", "mov", "m4v", "avi", "mkv", "webm", "wmv", "mpg", "mpeg"].contains(&ext.as_str());
+    let video = f.iter().any(|x| x.num == 6) || video_ext;
+    Some(PpMedia { path, relative, video })
+}
+
+/// `Color { float red = 1; green = 2; blue = 3; alpha = 4; }` with alpha.
+fn rgba_of(b: &[u8]) -> Option<[u8; 4]> {
+    let f = parse_msg(b)?;
+    if f.iter().any(|x| x.num > 4 || f32_of(x).is_none()) {
+        return None;
+    }
+    let ch = |n: u32| (f.iter().find(|x| x.num == n).and_then(f32_of).unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some([ch(1), ch(2), ch(3), ch(4)])
+}
+
+/// Reads fill / opacity / name from a `Graphics.Element` (`fields`) whose
+/// `text = 13` is the message `text` (with `attributes = 3 { capitalization = 2 }`).
+fn element_props(el: &[Field], text: &[Field]) -> ElementProps {
+    let mut p = ElementProps::default();
+    p.name = direct_str(el, 2).filter(|s| !is_uuid(s)).unwrap_or_default().to_owned();
+    p.opacity = el.iter().find(|f| f.num == 5).and_then(f64_of).filter(|v| (0.0..=1.0).contains(v)).map(|v| v as f32);
+    // Fill { Color color = 1; …; bool enable = 4 }
+    if let Some(fill) = el.iter().find(|f| f.num == 9).and_then(bytes_of).and_then(parse_msg) {
+        let enabled = fill.iter().any(|f| f.num == 4 && varint_of(f) == Some(1));
+        if enabled {
+            p.fill = fill.iter().find(|f| f.num == 1).and_then(bytes_of).and_then(rgba_of);
+            p.media = fill.iter().find(|f| f.num == 3).and_then(bytes_of).and_then(media_of);
+        }
+    }
+    p.valign = Some(text.iter().find(|f| f.num == 6).and_then(varint_of).unwrap_or(0).min(2) as u8);
+    if let Some(attrs) = text.iter().find(|f| f.num == 3).and_then(bytes_of).and_then(parse_msg) {
+        p.caps = attrs.iter().find(|f| f.num == 2).and_then(varint_of).unwrap_or(0).min(255) as u8;
+    }
+    p
 }
 
 /// `Rect { Point origin = 1 {x=1,y=2}; Size size = 2 {w=1,h=2} }` with doubles.
@@ -446,7 +538,12 @@ pub fn text_hits(b: &[u8]) -> Vec<TextHit> {
             if inner.starts_with(b"{\\rtf") {
                 let rtf = parse_rtf(&String::from_utf8_lossy(inner));
                 let bounds = ancestors.iter().rev().take(3).find_map(|a| direct_rect(a));
-                out.push(TextHit { rtf, bounds });
+                // `Graphics.Element { …; Text text = 13 { …; bytes rtf_data = 5 } }`
+                let el = match ancestors.len().checked_sub(2).map(|i| &ancestors[i]) {
+                    Some(parent) if f.num == 5 && parent.iter().any(|p| p.num == 13 && bytes_of(p) == Some(b)) => element_props(parent, &fields),
+                    _ => ElementProps::default(),
+                };
+                out.push(TextHit { rtf, bounds, el });
             } else if inner.len() > 2 {
                 walk(inner, depth + 1, ancestors, out);
             }
@@ -736,7 +833,41 @@ pub fn parse_playlists(bytes: &[u8]) -> Vec<PpPlaylist> {
 #[derive(Clone, Debug)]
 pub struct PpTheme {
     pub name: String,
-    pub slides: Vec<(String, TextHit)>,
+    pub slides: Vec<PpThemeSlide>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PpThemeSlide {
+    pub label: String,
+    /// The text element that carries the theme's look.
+    pub hit: TextHit,
+    /// Background colour when the slide draws one (None = transparent).
+    pub background: Option<[u8; 4]>,
+    /// The slide's other elements, front first: further text boxes, and filled
+    /// elements without text (e.g. a dimming rectangle) which become shapes.
+    pub shapes: Vec<TextHit>,
+}
+
+/// `Slide { …; bool draws_background_color = 4; Color background_color = 5; … }` found
+/// in a theme cue (the first nested message that has a `size = 6` and elements).
+fn slide_background(b: &[u8]) -> Option<[u8; 4]> {
+    fn find(b: &[u8], depth: usize) -> Option<Vec<Field<'_>>> {
+        if depth > 4 {
+            return None;
+        }
+        let f = parse_msg(b)?;
+        let has_size = f.iter().any(|x| x.num == 6 && bytes_of(x).and_then(parse_msg).is_some_and(|s| s.iter().all(|v| f64_of(v).is_some())));
+        if has_size && f.iter().any(|x| x.num == 1) {
+            return Some(f);
+        }
+        f.iter().filter_map(bytes_of).find_map(|inner| find(inner, depth + 1))
+    }
+    let slide = find(b, 0)?;
+    let draws = slide.iter().any(|x| x.num == 4 && varint_of(x) == Some(1));
+    if !draws {
+        return None;
+    }
+    slide.iter().find(|x| x.num == 5).and_then(bytes_of).and_then(rgba_of).filter(|c| c[3] > 0)
 }
 
 pub fn parse_theme(bytes: &[u8], name: &str) -> Option<PpTheme> {
@@ -747,9 +878,12 @@ pub fn parse_theme(bytes: &[u8], name: &str) -> Option<PpTheme> {
             for (i, f) in top.iter().filter(|f| f.num == n).enumerate() {
                 let Some(b) = bytes_of(f) else { continue };
                 let label = parse_msg(b).and_then(|fs| direct_str(&fs, 2).filter(|s| !is_uuid(s)).map(str::to_owned)).unwrap_or_else(|| format!("Slide {}", i + 1));
-                if let Some(hit) = text_hits(b).into_iter().find(|h| h.bounds.is_some()) {
-                    slides.push((label, hit));
-                }
+                let hits: Vec<TextHit> = text_hits(b).into_iter().filter(|h| h.bounds.is_some()).collect();
+                // The look comes from the first element with text; empty filled boxes are shapes.
+                let main = hits.iter().position(|h| !h.rtf.text.trim().is_empty()).or(if hits.is_empty() { None } else { Some(0) });
+                let Some(main) = main else { continue };
+                let shapes = hits.iter().enumerate().filter(|(j, h)| *j != main && (!h.rtf.text.trim().is_empty() || h.el.fill.is_some() || h.el.media.is_some())).map(|(_, h)| h.clone()).collect();
+                slides.push(PpThemeSlide { label, hit: hits[main].clone(), background: slide_background(b), shapes });
             }
         }
         None => return None,
@@ -955,7 +1089,10 @@ pub fn scan(root: &Path) -> Scan {
             let parent = f.parent().filter(|p| *p != td.as_path()).and_then(|p| p.file_name()).and_then(|n| n.to_str());
             let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("Theme");
             let name = parent.unwrap_or(stem);
-            if let Some(t) = parse_theme(&b, name) {
+            if let Some(mut t) = parse_theme(&b, name) {
+                if let Some(dir) = f.parent() {
+                    resolve_theme_media(&mut t, dir);
+                }
                 match out.themes.iter_mut().find(|x| x.name == t.name) {
                     Some(existing) => existing.slides.extend(t.slides),
                     None => out.themes.push(t),
@@ -1008,7 +1145,19 @@ pub fn style_of(hit: &TextHit) -> TextStyle {
         // A real italic face replaces the slanted look.
         italic: hit.rtf.italic && !installed,
         box_rect: [(b[0] / PP_W) as f32, (b[1] / PP_H) as f32, (b[2] / PP_W) as f32, (b[3] / PP_H) as f32],
-        valign: VAlign::Center,
+        valign: match hit.el.valign {
+            Some(0) => VAlign::Top,
+            Some(2) => VAlign::Bottom,
+            _ => VAlign::Center,
+        },
+        box_fill: hit.el.fill.filter(|c| c[3] > 0).map(|c| Rgba(c)),
+        opacity: hit.el.opacity.unwrap_or(1.0),
+        uppercase: hit.el.caps == 1,
+        transform: match hit.el.caps {
+            2 => TextTransform::SmallCaps,
+            3 | 4 => TextTransform::Title,
+            _ => TextTransform::None,
+        },
         ..TextStyle::default()
     }
 }
@@ -1056,26 +1205,95 @@ pub fn to_presentation(p: &PpPresentation, library: &str) -> Presentation {
     }
 }
 
+/// Media saved with an absolute path from another computer (or a moved folder) is
+/// looked up next to the theme file using its relative path ("Assets/…").
+pub fn resolve_theme_media(t: &mut PpTheme, dir: &Path) {
+    for s in &mut t.slides {
+        for h in std::iter::once(&mut s.hit).chain(s.shapes.iter_mut()) {
+            let Some(m) = h.el.media.as_mut() else { continue };
+            if Path::new(&m.path).is_file() {
+                continue;
+            }
+            let local = m.relative.as_deref().map(|r| dir.join(r)).or_else(|| Path::new(&m.path.replace('\\', "/")).file_name().map(|n| dir.join("Assets").join(n)));
+            if let Some(p) = local.filter(|p| p.is_file()) {
+                m.path = p.to_string_lossy().into_owned();
+            }
+        }
+    }
+}
+
+fn media_background(m: &PpMedia) -> Background {
+    if m.video {
+        Background::Video { path: m.path.clone() }
+    } else {
+        Background::Image { path: m.path.clone() }
+    }
+}
+
+/// A media element that fills the whole 1920×1080 canvas at full opacity.
+fn covers_canvas(h: &TextHit) -> bool {
+    let Some([x, y, w, h_]) = h.bounds else { return false };
+    let tol = 4.0;
+    x <= tol && y <= tol && x + w >= PP_W - tol && y + h_ >= PP_H - tol && h.el.opacity.unwrap_or(1.0) >= 0.999
+}
+
 pub fn theme_to_presentation(t: &PpTheme) -> Presentation {
     let slides = t
         .slides
         .iter()
-        .map(|(label, hit)| Slide {
-            id: 0,
-            text: if hit.rtf.text.trim().is_empty() { "Sample text".into() } else { hit.rtf.text.clone() },
-            group: label.clone(),
-            group_color: Rgba::rgb(90, 90, 100),
-            notes: String::new(),
-            footer: String::new(),
-            parallel: Vec::new(),
-            background: None,
-            enabled: true,
-            style: Some(style_of(hit)),
-            elements: Vec::new(),
-            text_build: BuildPair::default(),
+        .map(|ts| {
+            let hit = &ts.hit;
+            // A full-screen picture/video at the very back becomes the slide background.
+            let mut shapes: Vec<&TextHit> = ts.shapes.iter().collect();
+            let media_bg = match shapes.last() {
+                Some(h) if h.rtf.text.trim().is_empty() && covers_canvas(h) => h.el.media.as_ref().map(media_background),
+                _ => None,
+            };
+            if media_bg.is_some() {
+                shapes.pop();
+            }
+            let elements = shapes
+                .into_iter()
+                .map(|h| {
+                    if let (Some(m), true) = (&h.el.media, h.rtf.text.trim().is_empty()) {
+                        let mut style = style_of(h);
+                        style.uppercase = false;
+                        style.box_fill = None;
+                        let name = Path::new(&m.path.replace('\\', "/")).file_stem().and_then(|n| n.to_str()).unwrap_or("Media").to_owned();
+                        let source = if m.video { MediaSource::Video(m.path.clone()) } else { MediaSource::Image(m.path.clone()) };
+                        return Element { name: if h.el.name.is_empty() { name } else { h.el.name.clone() }, kind: ElementKind::Media { source }, style, ..Default::default() };
+                    }
+                    if !h.rtf.text.trim().is_empty() {
+                        return Element { name: if h.el.name.is_empty() { "Text".into() } else { h.el.name.clone() }, kind: ElementKind::Text, text: h.rtf.text.clone(), style: style_of(h), ..Default::default() };
+                    }
+                    let mut style = style_of(h);
+                    style.uppercase = false;
+                    Element {
+                        name: if h.el.name.is_empty() { "Rectangle".into() } else { h.el.name.clone() },
+                        kind: ElementKind::Shape { shape: ShapeKind::Rectangle, sides: 4 },
+                        style,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            Slide {
+                id: 0,
+                text: if hit.rtf.text.trim().is_empty() { "Sample text".into() } else { hit.rtf.text.clone() },
+                group: ts.label.clone(),
+                group_color: Rgba::rgb(90, 90, 100),
+                notes: String::new(),
+                footer: String::new(),
+                parallel: Vec::new(),
+                // No background in ProPresenter = transparent (only the text shows).
+                background: media_bg.or_else(|| ts.background.map(|c| Background::Solid(Rgba(c)))),
+                enabled: true,
+                style: Some(style_of(hit)),
+                elements,
+                text_build: BuildPair::default(),
+            }
         })
         .collect();
-    Presentation { name: t.name.clone(), kind: PresentationKind::Theme, background: Some(Background::Solid(Rgba::rgb(0, 0, 0))), slides, ..Default::default() }
+    Presentation { name: t.name.clone(), kind: PresentationKind::Theme, background: None, slides, ..Default::default() }
 }
 
 #[cfg(test)]
@@ -1154,6 +1372,107 @@ pub mod tests {
     const G1: &str = "22222222-0000-0000-0000-000000000001";
     const G2: &str = "22222222-0000-0000-0000-000000000002";
     const A1: &str = "33333333-0000-0000-0000-000000000001";
+
+    fn varint_field(num: u32, v: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        key(num, 0, &mut o);
+        put_varint(v, &mut o);
+        o
+    }
+
+    /// Mirrors ProPresenter 7's stock "Custom" theme: a lower third with a black
+    /// (94 % alpha) box on a transparent slide, and an ALL CAPS centred title over a
+    /// 60 % black full-screen rectangle.
+    #[test]
+    fn theme_fill_caps_and_transparency() {
+        let color = |r: f32, g: f32, b: f32, a: f32| cat(&[flt(1, r), flt(2, g), flt(3, b), flt(4, a)]);
+        let element = |bounds: Vec<u8>, opacity: f64, fill: Vec<u8>, caps: u64, text: &str| {
+            let attrs = cat(&[bytes(1, &bytes(1, b"Gotham-Black")), if caps > 0 { varint_field(2, caps) } else { Vec::new() }]);
+            let txt = cat(&[bytes(3, &attrs), bytes(5, rtf(text).as_bytes()), varint_field(6, 1)]);
+            cat(&[uuid(1, "AAAAAAAA-0000-0000-0000-000000000009"), bytes(3, &bounds), dbl(5, opacity), bytes(9, &fill), bytes(13, &txt)])
+        };
+        let slide = |els: &[Vec<u8>], name: &str| {
+            let mut sl: Vec<u8> = els.iter().flat_map(|e| bytes(1, &bytes(1, e))).collect();
+            sl.extend(bytes(5, &flt(4, 1.0)));
+            sl.extend(bytes(6, &cat(&[dbl(1, 1920.0), dbl(2, 1080.0)])));
+            bytes(3, &cat(&[bytes(1, &sl), bytes(2, name.as_bytes())]))
+        };
+        let lower = element(rect(110.0, 871.0, 1700.0, 163.0), 1.0, cat(&[bytes(1, &flt(4, 0.94)), varint_field(4, 1)]), 0, "Line 1");
+        // Blue fill colour but disabled (no `enable`).
+        let title = element(rect(240.0, 135.0, 1440.0, 810.0), 1.0, bytes(1, &color(0.1, 0.5, 1.0, 1.0)), 1, "Title");
+        let dim = element(rect(0.0, 0.0, 1920.0, 1080.0), 0.6, cat(&[bytes(1, &flt(4, 1.0)), varint_field(4, 1)]), 0, "");
+        let verse = element(rect(100.0, 400.0, 1700.0, 400.0), 1.0, Vec::new(), 0, "Texto del versículo");
+        let label = element(rect(400.0, 180.0, 1100.0, 200.0), 1.0, Vec::new(), 0, "LIBRO NN");
+        let file = cat(&[slide(&[lower], "Low Third"), slide(&[title, dim], "Centered"), slide(&[verse, label], "Verse")]);
+
+        let t = parse_theme(&file, "Custom").expect("theme");
+        assert_eq!(t.slides.len(), 3);
+        let p = theme_to_presentation(&t);
+        assert!(p.background.is_none());
+        let s0 = &p.slides[0];
+        assert!(s0.background.is_none(), "no background drawn = transparent");
+        let st0 = s0.style.as_ref().unwrap();
+        assert_eq!(st0.box_fill, Some(Rgba([0, 0, 0, 240])));
+        assert!(!st0.uppercase);
+        assert!(s0.elements.is_empty());
+
+        let s1 = &p.slides[1];
+        assert_eq!(s1.text, "Title");
+        let st1 = s1.style.as_ref().unwrap();
+        assert!(st1.uppercase);
+        assert_eq!(st1.box_fill, None, "disabled fill is ignored");
+        assert_eq!(s1.elements.len(), 1);
+        let rect_el = &s1.elements[0];
+        assert!(matches!(rect_el.kind, ElementKind::Shape { shape: ShapeKind::Rectangle, .. }));
+        assert_eq!(rect_el.style.box_fill, Some(Rgba([0, 0, 0, 255])));
+        assert!((rect_el.style.opacity - 0.6).abs() < 1e-4);
+        assert_eq!(st1.valign, VAlign::Center);
+        // A second text box is kept as a text element, not dropped.
+        let s2 = &p.slides[2];
+        assert_eq!(s2.text, "Texto del versículo");
+        assert_eq!(s2.elements.len(), 1);
+        assert!(matches!(s2.elements[0].kind, ElementKind::Text));
+        assert_eq!(s2.elements[0].text, "LIBRO NN");
+    }
+
+    #[test]
+    fn rtf_keeps_leading_line_break() {
+        let r = parse_rtf(r"{\rtf1\ansi\pard\qc\fs80 \par RESALTADO\par}");
+        assert_eq!(r.text, "\nRESALTADO");
+    }
+
+    /// A full-screen picture at the back of a theme slide becomes its background;
+    /// a smaller video stays a media element.
+    #[test]
+    fn theme_media_fills() {
+        let media = |path: &str, video: bool| {
+            let url = cat(&[bytes(1, path.as_bytes()), bytes(4, &cat(&[varint_field(1, 12), bytes(2, b"Assets/x")]))]);
+            let kind = if video { bytes(6, &[]) } else { bytes(5, &[]) };
+            cat(&[bytes(9, &cat(&[bytes(3, &cat(&[uuid(1, "CCCCCCCC-0000-0000-0000-000000000001"), bytes(2, &url), kind])), varint_field(4, 1)]))])
+        };
+        let el = |r: Vec<u8>, fill: Vec<u8>, text: &str| cat(&[uuid(1, "AAAAAAAA-0000-0000-0000-000000000009"), bytes(3, &r), dbl(5, 1.0), fill, bytes(13, &bytes(5, rtf(text).as_bytes()))]);
+        let verse = el(rect(100.0, 100.0, 1700.0, 800.0), Vec::new(), "Juan 3:16");
+        let clip = el(rect(1500.0, 50.0, 300.0, 200.0), media("C:/x/clip.mp4", true), "");
+        let pic = el(rect(0.0, 0.5, 1920.0, 1080.0), media("C:/x/fondo.jpg", false), "");
+        let mut sl: Vec<u8> = [verse, clip, pic].iter().flat_map(|e| bytes(1, &bytes(1, e))).collect();
+        sl.extend(bytes(6, &cat(&[dbl(1, 1920.0), dbl(2, 1080.0)])));
+        let file = bytes(3, &cat(&[bytes(1, &sl), bytes(2, b"Biblia")]));
+        let p = theme_to_presentation(&parse_theme(&file, "T").unwrap());
+        let s = &p.slides[0];
+        assert_eq!(s.background, Some(Background::Image { path: "C:/x/fondo.jpg".into() }));
+        assert_eq!(s.elements.len(), 1);
+        assert!(matches!(&s.elements[0].kind, ElementKind::Media { source: MediaSource::Video(v) } if v == "C:/x/clip.mp4"));
+    }
+
+    #[test]
+    fn theme_text_styles_apply_in_order() {
+        let st = |size: f32| TextStyle { size, ..TextStyle::default() };
+        let text = |s: &str| Element { text: s.into(), style: st(10.0), ..Default::default() };
+        let shape = Element { kind: ElementKind::Shape { shape: ShapeKind::Rectangle, sides: 4 }, style: st(10.0), ..Default::default() };
+        let mut els = vec![text("a"), shape, text("b"), text("c")];
+        apply_extra_text_styles(&mut els, &[st(20.0), st(30.0)]);
+        assert_eq!(els.iter().map(|e| e.style.size).collect::<Vec<_>>(), vec![20.0, 10.0, 30.0, 10.0]);
+    }
 
     pub fn sample_pro() -> Vec<u8> {
         let rtf_notes = "{\\rtf1\\ansi Saludar}";

@@ -98,6 +98,7 @@ impl PresenterApp {
                     return;
                 };
                 let Some((style, bg)) = self.lib.theme_look(r) else { return };
+                let extra: Vec<TextStyle> = self.lib.theme_text_styles(r).into_iter().skip(1).collect();
                 let name = self.lib.theme_slide(r).map(|(t, s)| format!("{} · {}", t.name, s.group)).unwrap_or_default();
                 self.mutate("", |l| {
                     if let Some(p) = l.presentation_mut(pid) {
@@ -107,6 +108,8 @@ impl PresenterApp {
                         // Theme looks apply to every slide.
                         for s in &mut p.slides {
                             s.style = None;
+                            // Second, third… text boxes take the theme's next text styles.
+                            apply_extra_text_styles(&mut s.elements, &extra);
                         }
                     }
                 });

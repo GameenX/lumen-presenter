@@ -111,6 +111,8 @@ pub struct Live {
 pub struct OutputOverride {
     /// Slides on this screen are shown with this style (theme slide look).
     pub style: Option<TextStyle>,
+    /// The theme slide's further text styles, applied in order to the slide's text elements.
+    pub extra: Vec<TextStyle>,
     /// Mask: this background is drawn over the output except inside the style's text box.
     pub mask: Option<(TextStyle, Background)>,
 }
@@ -159,6 +161,21 @@ pub fn paint_background(
         paint_image_cover(p, rect, path, alpha);
         return;
     }
+    let mut video_error = None;
+    if let Background::Video { path } = bg {
+        match video_texture(p.ctx(), path) {
+            Ok(Some(tex)) => {
+                paint_texture_cover(p, rect, &tex, alpha);
+                return;
+            }
+            Ok(None) => {
+                // First frame on its way.
+                p.rect_filled(rect, 0.0, Color32::BLACK.gamma_multiply(alpha));
+                return;
+            }
+            Err(e) => video_error = Some(e),
+        }
+    }
     let (a, b) = bg.colors();
     let aspect = rect.width() / rect.height().max(1.0);
     if cx.gpu {
@@ -189,11 +206,12 @@ pub fn paint_background(
     if label {
         let note = match bg {
             Background::Video { path } => Some(format!(
-                "▶ {}\nvideo playback is not included in this version",
+                "▶ {}\n{}",
                 std::path::Path::new(path)
                     .file_name()
                     .and_then(|f| f.to_str())
-                    .unwrap_or(path)
+                    .unwrap_or(path),
+                video_error.as_deref().unwrap_or("video cannot be played")
             )),
             Background::Capture { name } => Some(format!(
                 "◉ {name}\ncapture input is not included in this version"
@@ -218,6 +236,17 @@ pub fn paint_gradient_mesh(p: &egui::Painter, rect: Rect, bg: &Background, alpha
     if let Background::Image { path } = bg {
         paint_image_cover(p, rect, path, alpha);
         return;
+    }
+    if let Background::Video { path } = bg {
+        if let Ok(tex) = video_texture(p.ctx(), path) {
+            match tex {
+                Some(tex) => paint_texture_cover(p, rect, &tex, alpha),
+                None => {
+                    p.rect_filled(rect, 0.0, Color32::BLACK.gamma_multiply(alpha));
+                }
+            }
+            return;
+        }
     }
     let (a, b) = bg.colors();
     let (ca, cb) = (
@@ -576,10 +605,14 @@ fn paint_element(p: &egui::Painter, r: Rect, el: &Element, alpha: f32, k: f32) {
                     }
                     None => placeholder(p, r, "▣", "Loading image…", alpha, k),
                 },
-                MediaSource::Video(path) => {
-                    let name = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).unwrap_or(path);
-                    placeholder(p, r, "▶", &format!("{name}\nvideo playback not included yet"), alpha, k)
-                }
+                MediaSource::Video(path) => match video_texture(p.ctx(), path) {
+                    Ok(Some(tex)) => paint_texture_cover(&p.with_clip_rect(r.intersect(p.clip_rect())), r, &tex, alpha),
+                    Ok(None) => placeholder(p, r, "▶", "Loading video…", alpha, k),
+                    Err(e) => {
+                        let name = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).unwrap_or(path);
+                        placeholder(p, r, "▶", &format!("{name}\n{e}"), alpha, k)
+                    }
+                },
                 MediaSource::Background(bg) => paint_gradient_mesh(p, r, bg, alpha, 0.0),
             }
         }
@@ -768,6 +801,11 @@ pub fn paint_image_cover(p: &egui::Painter, rect: Rect, path: &str, alpha: f32) 
         p.rect_filled(rect, 0.0, Color32::from_gray(24).gamma_multiply(alpha));
         return;
     };
+    paint_texture_cover(p, rect, &tex, alpha);
+}
+
+/// Draws a texture filling `rect`, cropped to keep its aspect ratio.
+fn paint_texture_cover(p: &egui::Painter, rect: Rect, tex: &egui::TextureHandle, alpha: f32) {
     let [w, h] = tex.size();
     let img_aspect = w as f32 / (h as f32).max(1.0);
     let rect_aspect = rect.width() / rect.height().max(1.0);
@@ -779,6 +817,32 @@ pub fn paint_image_cover(p: &egui::Painter, rect: Rect, path: &str, alpha: f32) 
         Rect::from_min_max(pos2(0.0, 0.5 - v * 0.5), pos2(1.0, 0.5 + v * 0.5))
     };
     p.image(tex.id(), rect, uv, Color32::WHITE.gamma_multiply(alpha));
+}
+
+/// The current frame of a playing video as a texture (None until the first frame
+/// arrives); `Err` holds why the video cannot play.
+pub fn video_texture(ctx: &egui::Context, path: &str) -> Result<Option<egui::TextureHandle>, String> {
+    let id = egui::Id::new(("media_video", path));
+    let mut tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let wake_ctx = ctx.clone();
+    match crate::media::poll_video(path, move || wake_ctx.request_repaint()) {
+        crate::media::VideoPoll::Failed(e) => return Err(e),
+        crate::media::VideoPoll::Frame(f) => {
+            let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+            match tex.as_mut() {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    let t = ctx.load_texture(format!("video:{path}"), img, egui::TextureOptions::LINEAR);
+                    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+                    tex = Some(t);
+                }
+            }
+        }
+        crate::media::VideoPoll::Playing => {}
+    }
+    // Keep asking while it plays so the decoder knows it is still on screen.
+    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    Ok(tex)
 }
 
 /// Image textures for media elements: decoded on a background thread, then
@@ -976,6 +1040,9 @@ pub fn paint_audience(
                 Some(style) => {
                     let mut themed = s.clone();
                     themed.style = style.clone();
+                    if let Some(o) = over {
+                        crate::model::apply_extra_text_styles(&mut themed.elements, &o.extra);
+                    }
                     paint_slide_anim(pp, r, &themed, a, scale, off, out)
                 }
                 None => paint_slide_anim(pp, r, s, a, scale, off, out),

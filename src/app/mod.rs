@@ -1096,12 +1096,13 @@ impl PresenterApp {
         for scr in self.lib.settings.screens.iter().filter(|s| s.kind == ScreenKind::Audience) {
             let layers = look.layers(scr.id);
             let style = layers.theme.and_then(|r| self.lib.theme_look(r)).map(|(st, _)| st);
+            let extra: Vec<TextStyle> = layers.theme.map(|r| self.lib.theme_text_styles(r).into_iter().skip(1).collect()).unwrap_or_default();
             let mask = layers
                 .mask
                 .and_then(|r| self.lib.theme_look(r))
                 .map(|(st, bg)| (st, bg.unwrap_or(Background::Solid(Rgba::rgb(0, 0, 0)))));
             if style.is_some() || mask.is_some() {
-                overrides.insert(scr.id, compositor::OutputOverride { style, mask });
+                overrides.insert(scr.id, compositor::OutputOverride { style, extra, mask });
             }
         }
         if overrides != self.live.overrides {

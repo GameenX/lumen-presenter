@@ -1213,6 +1213,14 @@ impl Library {
         let s = t.slides.iter().find(|s| s.id == r.slide)?;
         Some((t, s))
     }
+    /// Styles of a theme slide's text boxes in order: its main text first, then each
+    /// text element. A slide's n-th text box takes the n-th style.
+    pub fn theme_text_styles(&self, r: ThemeRef) -> Vec<TextStyle> {
+        let Some((t, s)) = self.theme_slide(r) else { return Vec::new() };
+        let mut out = vec![s.style.clone().unwrap_or_else(|| t.style.clone())];
+        out.extend(s.elements.iter().filter(|e| matches!(e.kind, ElementKind::Text)).map(|e| e.style.clone()));
+        out
+    }
     /// Text style + background of a theme slide.
     pub fn theme_look(&self, r: ThemeRef) -> Option<(TextStyle, Option<Background>)> {
         let (t, s) = self.theme_slide(r)?;
@@ -1396,5 +1404,14 @@ mod tests {
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[1], ("c".into(), "Verse 1".into()));
         assert_eq!(parsed[2], ("d".into(), "Chorus".into()));
+    }
+}
+
+/// Gives a slide's text elements (after its main text) the theme's secondary text
+/// styles in order: the first text element gets `extra[0]`, the second `extra[1]`…
+/// Text elements beyond the theme's count keep their own style.
+pub fn apply_extra_text_styles(elements: &mut [Element], extra: &[TextStyle]) {
+    for (el, st) in elements.iter_mut().filter(|e| matches!(e.kind, ElementKind::Text)).zip(extra) {
+        el.style = st.clone();
     }
 }
