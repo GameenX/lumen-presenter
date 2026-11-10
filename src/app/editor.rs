@@ -73,10 +73,16 @@ impl PresenterApp {
             .max_size(560.0)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme().surface_chrome))
-            .show(ui, |ui| self.edit_inspector(ui, &pres));
+            .show(ui, |ui| {
+                self.edit_inspector(ui, &pres);
+                self.focus_pane(ui, ui.max_rect(), Pane::EditInspector);
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme().surface_chrome))
-            .show(ui, |ui| self.edit_canvas(ui, &pres));
+            .show(ui, |ui| {
+                self.edit_canvas(ui, &pres);
+                self.focus_pane(ui, ui.max_rect(), Pane::EditCanvas);
+            });
     }
 
     // -----------------------------------------------------------------
@@ -107,12 +113,15 @@ impl PresenterApp {
             .min_size(60.0)
             .max_size((ui.available_height() - 80.0).max(80.0))
             .frame(egui::Frame::new().fill(theme().surface_chrome))
-            .show(ui, |ui| self.edit_objects(ui, pres));
+            .show(ui, |ui| {
+                self.edit_objects(ui, pres);
+                self.focus_pane(ui, ui.max_rect(), Pane::EditObjects);
+            });
         let list_h = ui.available_height().max(60.0);
         let cx = self.paint_ctx();
         let mut select = None;
         let focus_ring = self.edit_focus_slides;
-        egui::Frame::new().fill(theme().surface_chrome).show(ui, |ui| {
+        let list_rect = egui::Frame::new().fill(theme().surface_chrome).show(ui, |ui| {
             ui.set_min_height(list_h);
             egui::ScrollArea::vertical().id_salt("edit_list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -163,7 +172,8 @@ impl PresenterApp {
                     });
                 }
             });
-        });
+        }).response.rect;
+        self.focus_pane(ui, Rect::from_min_max(head.min, pos2(head.max.x, list_rect.max.y)), Pane::EditSlides);
         if let Some(i) = select {
             // Clicking a slide gives the slide list focus: Delete now removes the slide.
             self.sel_slide = i;

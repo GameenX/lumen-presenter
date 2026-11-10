@@ -16,6 +16,7 @@ mod bin;
 mod editor;
 mod editor_inspector;
 mod editor_fonts;
+mod focus;
 mod menus;
 mod ndi_out;
 mod panels;
@@ -30,6 +31,8 @@ mod themes_ui;
 mod transitions;
 
 use transitions::TransTarget;
+use focus::Pane;
+use panels::DragPres;
 
 use crate::audio::{AudioCmd, AudioEngine};
 use crate::bible::{self, BibleTranslation, VerseRef};
@@ -93,10 +96,20 @@ enum MediaCat {
     Playlist(u64),
 }
 
-struct ImportDialog {
-    paths: Vec<PathBuf>,
+/// One translation to import: a single file, or all selected USFM files together.
+struct ImportEntry {
+    /// File name(s) shown as the entry's heading.
+    label: String,
+    /// Parsed translation and detected format, or why the file could not be read.
+    parsed: Result<(BibleTranslation, &'static str), String>,
     name: String,
     abbrev: String,
+    /// Chosen book-name language; only asked when the file had no real book names.
+    lang: Option<bible::BookLanguage>,
+}
+
+struct ImportDialog {
+    entries: Vec<ImportEntry>,
 }
 
 struct BibleUi {
@@ -114,6 +127,8 @@ struct BibleUi {
     cites: Vec<String>,
     /// Background of the scripture theme (None = keep the current one).
     background: Option<Background>,
+    /// Translation clicked last (Delete in the Translations pane removes it).
+    tr_sel: Option<i64>,
 }
 
 struct Shot {
@@ -173,6 +188,7 @@ pub(super) enum ShowFocus {
 pub(super) enum PendingDelete {
     Presentation(u64, String),
     Playlist(u64, String),
+    Translation(i64, String),
 }
 
 enum SlideAction {
@@ -262,6 +278,11 @@ pub struct PresenterApp {
     edit_focus_text: bool,
     trans_picker: Option<TransTarget>,
     show_focus: ShowFocus,
+    /// The pane clicked last (highlighted; Delete acts on it).
+    pane: Pane,
+    /// Reflow preview: thumbnail width and the selected slide.
+    reflow_zoom: f32,
+    reflow_sel: Option<usize>,
     /// Selected row of the open playlist (a song may appear twice).
     sel_item: Option<usize>,
     confirm_delete: Option<PendingDelete>,
@@ -429,6 +450,9 @@ impl PresenterApp {
             edit_focus_text: false,
             trans_picker: None,
             show_focus: ShowFocus::None,
+            pane: Pane::None,
+            reflow_zoom: 180.0,
+            reflow_sel: None,
             sel_item: None,
             confirm_delete: None,
             song_import: None,
@@ -461,6 +485,7 @@ impl PresenterApp {
                 slides: Vec::new(),
                 cites: Vec::new(),
                 background: None,
+                tr_sel: None,
             },
             message_input: String::new(),
             stage_msg_input: String::new(),
@@ -502,6 +527,24 @@ impl PresenterApp {
             "bible" => app.mode = Mode::Bible,
             _ => {}
         }
+        // LUMEN_PANE=<pane>: start with that pane active (for checks).
+        app.pane = match std::env::var("LUMEN_PANE").unwrap_or_default().as_str() {
+            "library" => Pane::Library,
+            "media" => Pane::Media,
+            "slides" => Pane::ShowSlides,
+            "editslides" => Pane::EditSlides,
+            "objects" => Pane::EditObjects,
+            "canvas" => Pane::EditCanvas,
+            "inspector" => Pane::EditInspector,
+            "translations" => Pane::BibleTranslations,
+            "books" => Pane::BibleBooks,
+            "chapters" => Pane::BibleChapters,
+            "verses" => Pane::BibleVerses,
+            "output" => Pane::BibleOutput,
+            "reflowtext" => Pane::ReflowText,
+            "reflowpreview" => Pane::ReflowPreview,
+            _ => Pane::None,
+        };
         // LUMEN_BIBLE_THEME=<theme slide name> (e.g. "Verse bar"): scripture look for checks (not saved).
         if let Ok(name) = std::env::var("LUMEN_BIBLE_THEME") {
             app.lib.settings.bible_theme = app
@@ -1160,7 +1203,10 @@ impl eframe::App for PresenterApp {
             .default_size(W_PANEL)
             .min_size(320.0)
             .frame(side)
-            .show(ui, |ui| self.right_panel(ui));
+            .show(ui, |ui| {
+                self.right_panel(ui);
+                self.focus_pane(ui, ui.max_rect(), Pane::Live);
+            });
         }
         if self.bin_open && !full_editor && self.mode != Mode::Bible {
             egui::Panel::bottom("bin")
@@ -1168,7 +1214,10 @@ impl eframe::App for PresenterApp {
                 .default_size(230.0)
                 .min_size(140.0)
                 .frame(side)
-                .show(ui, |ui| self.bin_panel(ui));
+                .show(ui, |ui| {
+                    self.bin_panel(ui);
+                    self.focus_pane(ui, ui.max_rect(), Pane::Media);
+                });
         }
         if !full_editor {
             egui::Panel::left("library")
@@ -1176,19 +1225,26 @@ impl eframe::App for PresenterApp {
                 .default_size(W_SIDEBAR + 20.0)
                 .min_size(200.0)
                 .frame(side)
-                .show(ui, |ui| self.left_panel(ui));
+                .show(ui, |ui| {
+                    self.left_panel(ui);
+                    self.focus_pane(ui, ui.max_rect(), Pane::Library);
+                });
         }
         let center = egui::Frame::new().fill(t.surface_app);
         egui::CentralPanel::default()
             .frame(center)
             .show(ui, |ui| match self.mode {
-                Mode::Show => self.slide_grid(ui),
+                Mode::Show => {
+                    self.slide_grid(ui);
+                    self.focus_pane(ui, ui.max_rect(), Pane::ShowSlides);
+                }
                 Mode::Edit => self.editor(ui),
                 Mode::Reflow => padded(ui, |ui| self.reflow_editor(ui)),
                 Mode::Bible => padded(ui, |ui| self.bible_panel(ui)),
             });
         self.bible_dialogs(&ctx);
         self.search_window(&ctx);
+        self.drag_ghost(&ctx);
         self.screen_config_window(&ctx);
         self.looks_window(&ctx);
         self.app_windows(&ctx);

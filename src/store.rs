@@ -27,9 +27,10 @@ pub enum StoreError {
 
 pub enum StoreCmd {
     SaveLibrary(Box<Library>),
-    /// Several files are concatenated (e.g. one USFM file per book).
-    ImportBibleFiles {
-        paths: Vec<PathBuf>,
+    /// A translation already parsed (and reviewed) in the import dialog.
+    ImportTranslation {
+        translation: Box<BibleTranslation>,
+        format: &'static str,
         name: String,
         abbrev: String,
     },
@@ -281,6 +282,7 @@ fn load_translation(
         name,
         abbrev,
         books,
+        generic_names: false,
     })
 }
 
@@ -391,19 +393,15 @@ fn store_thread(mut conn: Connection, rx: Receiver<StoreCmd>, ev: Sender<StoreEv
 
 fn handle_simple(conn: &mut Connection, cmd: StoreCmd, ev: &Sender<StoreEvent>) {
     let result: Result<Option<StoreEvent>, StoreError> = (|| match cmd {
-        StoreCmd::ImportBibleFiles {
-            paths,
+        StoreCmd::ImportTranslation {
+            translation,
+            format,
             name,
             abbrev,
         } => {
-            let mut text = String::new();
-            for p in &paths {
-                text.push_str(&bible::decode_text(&std::fs::read(p)?));
-                text.push('\n');
-            }
-            let (translation, format) = import_text(conn, &text, &name, &abbrev)?;
+            let id = insert_translation(conn, &name, &abbrev, &translation)?;
             Ok(Some(StoreEvent::TranslationImported {
-                translation,
+                translation: bible::into_arc(*translation, id, &name, &abbrev),
                 format,
             }))
         }

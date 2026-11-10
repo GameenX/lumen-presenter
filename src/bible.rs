@@ -91,6 +91,9 @@ pub struct BibleTranslation {
     pub abbrev: String,
     /// Sorted by book number.
     pub books: Vec<Book>,
+    /// Set by importers when the file named its books only by number or id
+    /// (e.g. `<BIBLEBOOK bnumber="1">`), so a language has to be picked.
+    pub generic_names: bool,
 }
 
 impl BibleTranslation {
@@ -254,6 +257,54 @@ pub const BOOKS: [&str; 66] = [
     "Revelation|rev|re|rv|apocalypse|revelations",
 ];
 
+/// Languages whose book names can be applied to a translation with generic names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BookLanguage {
+    English,
+    Spanish,
+}
+
+impl BookLanguage {
+    pub const ALL: [BookLanguage; 2] = [BookLanguage::English, BookLanguage::Spanish];
+    pub fn label(self) -> &'static str {
+        match self {
+            BookLanguage::English => "English",
+            BookLanguage::Spanish => "Español",
+        }
+    }
+    /// Name of a canonical book (1–66) in this language.
+    pub fn book_name(self, book: u16) -> Option<&'static str> {
+        let i = (book as usize).checked_sub(1)?;
+        match self {
+            BookLanguage::English => BOOKS.get(i).and_then(|s| s.split('|').next()),
+            BookLanguage::Spanish => BOOKS_ES.get(i).copied(),
+        }
+    }
+}
+
+/// Rename every canonical book (1–66) to its name in `lang`; extra books keep theirs.
+pub fn apply_book_names(t: &mut BibleTranslation, lang: BookLanguage) {
+    for b in &mut t.books {
+        if let Some(n) = lang.book_name(b.number) {
+            b.name = n.to_owned();
+        }
+    }
+    t.generic_names = false;
+}
+
+/// Spanish book names in canonical order.
+pub const BOOKS_ES: [&str; 66] = [
+    "Génesis", "Éxodo", "Levítico", "Números", "Deuteronomio", "Josué", "Jueces", "Rut",
+    "1 Samuel", "2 Samuel", "1 Reyes", "2 Reyes", "1 Crónicas", "2 Crónicas", "Esdras",
+    "Nehemías", "Ester", "Job", "Salmos", "Proverbios", "Eclesiastés", "Cantares", "Isaías",
+    "Jeremías", "Lamentaciones", "Ezequiel", "Daniel", "Oseas", "Joel", "Amós", "Abdías",
+    "Jonás", "Miqueas", "Nahúm", "Habacuc", "Sofonías", "Hageo", "Zacarías", "Malaquías",
+    "Mateo", "Marcos", "Lucas", "Juan", "Hechos", "Romanos", "1 Corintios", "2 Corintios",
+    "Gálatas", "Efesios", "Filipenses", "Colosenses", "1 Tesalonicenses", "2 Tesalonicenses",
+    "1 Timoteo", "2 Timoteo", "Tito", "Filemón", "Hebreos", "Santiago", "1 Pedro", "2 Pedro",
+    "1 Juan", "2 Juan", "3 Juan", "Judas", "Apocalipsis",
+];
+
 /// USFM / Paratext three-letter book ids in canonical order.
 const USFM_IDS: [&str; 66] = [
     "GEN", "EXO", "LEV", "NUM", "DEU", "JOS", "JDG", "RUT", "1SA", "2SA", "1KI", "2KI", "1CH",
@@ -283,7 +334,18 @@ pub fn normalize(name: &str) -> String {
     } else {
         lower
     };
-    lower.chars().filter(|c| c.is_alphanumeric()).collect()
+    lower
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            c => c,
+        })
+        .collect()
 }
 
 /// Exact match against canonical names, abbreviations and USFM ids.
@@ -440,10 +502,13 @@ pub fn decode_text(bytes: &[u8]) -> String {
 /// Collects verses in any order and produces a sorted [`BibleTranslation`].
 #[derive(Default)]
 pub struct Builder {
+    /// (number, display name, chapters, name is generic — a number or id, not a real name)
+    #[allow(clippy::type_complexity)]
     books: Vec<(
         u16,
         String,
         std::collections::BTreeMap<u16, std::collections::BTreeMap<u16, String>>,
+        bool,
     )>,
     order_counter: u16,
     pub name: String,
@@ -467,6 +532,9 @@ impl Builder {
             number = self.books.iter().map(|b| b.0).max().unwrap_or(0) + 1;
         }
         self.order_counter = self.order_counter.max(number);
+        // Numbers, USFM ids and abbreviations ("Gen", "1Cor") are not real book names.
+        let generic = name.parse::<u16>().is_ok()
+            || known.is_some_and(|n| normalize(name) != normalize(canonical_name(n)));
         let display = if name.parse::<u16>().is_ok()
             || (known.is_some()
                 && name.len() <= 3
@@ -478,7 +546,7 @@ impl Builder {
         } else {
             name.to_owned()
         };
-        self.books.push((number, display, Default::default()));
+        self.books.push((number, display, Default::default(), generic));
         self.books.len() - 1
     }
 
@@ -487,6 +555,7 @@ impl Builder {
         let i = self.book_index(key);
         if !display.trim().is_empty() {
             self.books[i].1 = display.trim().to_owned();
+            self.books[i].3 = false;
         }
     }
 
@@ -515,10 +584,13 @@ impl Builder {
         if self.verses == 0 {
             return Err(ImportError::NoVerses);
         }
-        let mut books: Vec<Book> = self
-            .books
-            .into_iter()
-            .filter(|b| !b.2.is_empty())
+        let kept = self.books.into_iter().filter(|b| !b.2.is_empty());
+        let mut generic_names = false;
+        let mut books: Vec<Book> = kept
+            .map(|(number, name, chapters, generic)| {
+                generic_names |= generic;
+                (number, name, chapters)
+            })
             .map(|(number, name, chapters)| Book {
                 number,
                 name,
@@ -540,6 +612,7 @@ impl Builder {
             name: self.name,
             abbrev: String::new(),
             books,
+            generic_names,
         })
     }
 }
@@ -1218,12 +1291,32 @@ mod tests {
     }
 
     #[test]
+    fn numbered_books_need_a_language() {
+        let xml = r#"<XMLBIBLE><BIBLEBOOK bnumber="1"><CHAPTER cnumber="1"><VERS vnumber="1">En el principio</VERS></CHAPTER></BIBLEBOOK><BIBLEBOOK bnumber="43"><CHAPTER cnumber="3"><VERS vnumber="16">Porque de tal manera</VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>"#;
+        let (mut tr, _) = import_any(xml).unwrap();
+        assert!(tr.generic_names);
+        apply_book_names(&mut tr, BookLanguage::Spanish);
+        assert_eq!(tr.book_name(1), "Génesis");
+        assert_eq!(tr.book_name(43), "Juan");
+        assert!(!tr.generic_names);
+        assert_eq!(normalize("Éxodo"), "exodo");
+        assert_eq!(parse_reference("juan 3:16", &tr).unwrap().book, 43);
+        let named = r#"<XMLBIBLE><BIBLEBOOK bname="Genesis"><CHAPTER cnumber="1"><VERS vnumber="1">In the beginning</VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>"#;
+        assert!(!import_any(named).unwrap().0.generic_names);
+        let usfm = "\\id GEN\n\\h Génesis\n\\c 1\n\\v 1 En el principio";
+        assert!(!import_any(usfm).unwrap().0.generic_names);
+        let usfm_no_h = "\\id GEN\n\\c 1\n\\v 1 In the beginning";
+        assert!(import_any(usfm_no_h).unwrap().0.generic_names);
+    }
+
+    #[test]
     fn refs() {
         let tr = BibleTranslation {
             id: 1,
             name: "T".into(),
             abbrev: "T".into(),
             books: vec![],
+            generic_names: false,
         };
         assert_eq!(
             parse_reference("1 Cor 13:4-7", &tr),

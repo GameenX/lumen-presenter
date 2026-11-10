@@ -292,11 +292,15 @@ pub struct Row<'a> {
     pub editing: bool,
     /// Overrides the `accent-tint` fill of a `Selected` row.
     pub tint: Option<Color32>,
+    /// The row can also be dragged (click and drag sense).
+    pub draggable: bool,
+    /// Something is being dragged over the row and can be dropped here: accent outline.
+    pub drop_target: bool,
 }
 
 impl<'a> Row<'a> {
     pub fn new(lead: Lead, label: &'a str) -> Self {
-        Self { lead, label, trailing: None, state: RowState::Default, live: false, editing: false, tint: None }
+        Self { lead, label, trailing: None, state: RowState::Default, live: false, editing: false, tint: None, draggable: false, drop_target: false }
     }
     pub fn editing(mut self, on: bool) -> Self {
         self.editing = on;
@@ -314,6 +318,14 @@ impl<'a> Row<'a> {
             pos2(outer.min.x + SPACE_2_5 + SPACE_2_5 + lead_w - 4.0, outer.min.y + 5.0),
             pos2(outer.max.x - SPACE_2_5 - SPACE_1_5, outer.max.y - 5.0),
         )
+    }
+    pub fn draggable(mut self, on: bool) -> Self {
+        self.draggable = on;
+        self
+    }
+    pub fn drop_target(mut self, on: bool) -> Self {
+        self.drop_target = on;
+        self
     }
     pub fn tint(mut self, tint: Color32) -> Self {
         self.tint = Some(tint);
@@ -341,7 +353,8 @@ impl<'a> Row<'a> {
     /// 32px row, 10px side margin, `radius-md`.
     pub fn show(self, ui: &mut Ui) -> Response {
         let t = theme();
-        let (outer, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        let sense = if self.draggable { Sense::click_and_drag() } else { Sense::click() };
+        let (outer, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), sense);
         button_info(&resp, self.label, Some(self.state != RowState::Default));
         if !ui.is_rect_visible(outer) {
             return resp;
@@ -356,6 +369,10 @@ impl<'a> Row<'a> {
         };
         if let Some(f) = fill {
             p.rect_filled(rect, radius(RADIUS_MD), f);
+        }
+        if self.drop_target {
+            p.rect_filled(rect, radius(RADIUS_MD), t.accent_tint);
+            p.rect_stroke(rect, radius(RADIUS_MD), egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
         }
         let ink = if self.state != RowState::Default || resp.hovered() { t.text_primary } else { t.text_secondary };
         let mut x = rect.min.x + SPACE_2_5;

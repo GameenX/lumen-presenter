@@ -88,10 +88,7 @@ impl PresenterApp {
             ui.vertical(|ui| {
                 ui.set_width(185.0);
                 rebuild |= self.translations_column(ui, avail.y);
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(170.0);
+                ui.add_space(8.0);
                 rebuild |= self.passage_column(ui, avail.y);
             });
             ui.separator();
@@ -106,7 +103,40 @@ impl PresenterApp {
     }
 
     fn translations_column(&mut self, ui: &mut egui::Ui, height: f32) -> bool {
+        let top = ui.cursor().min;
         section_header(ui, "TRANSLATIONS");
+        // Dropdown showing the translations in use; the full picker lives in its popup.
+        let current = {
+            let sel = self.selected_translations();
+            if sel.is_empty() {
+                "None selected".to_owned()
+            } else {
+                sel.iter()
+                    .enumerate()
+                    .map(|(i, t)| if i == 0 { format!("{} ★", t.abbrev) } else { t.abbrev.clone() })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }
+        };
+        let button = ui
+            .add_sized(
+                [180.0, 26.0],
+                egui::Button::new(RichText::new(format!("{current}  ⏷")).strong()).truncate(),
+            )
+            .on_hover_text("Choose translations, import a Bible");
+        let changed = egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(260.0)
+            .show(|ui| self.translations_menu(ui, height))
+            .map_or(false, |r| r.inner);
+        let bottom = ui.cursor().min.y;
+        self.focus_pane(ui, pane_rect(ui, top.y, bottom), Pane::BibleTranslations);
+        changed
+    }
+
+    /// Contents of the translations dropdown: tickable list, import button and help text.
+    fn translations_menu(&mut self, ui: &mut egui::Ui, height: f32) -> bool {
+        ui.set_width(260.0);
         ui.label(
             RichText::new(
                 "Tick any number to show them side by side. The first ticked (★) is the main one.",
@@ -119,6 +149,8 @@ impl PresenterApp {
         let mut delete: Option<i64> = None;
         let mut make_primary: Option<i64> = None;
         let mut rename: Option<(i64, String, String)> = None;
+        let mut picked: Option<i64> = None;
+        let tr_sel = self.bible.tr_sel;
         egui::ScrollArea::vertical()
             .id_salt("tr")
             .max_height(height * 0.55)
@@ -131,9 +163,12 @@ impl PresenterApp {
                         .iter()
                         .position(|&s| s == t.id);
                     let mut on = pos.is_some();
-                    ui.horizontal(|ui| {
+                    // Row fill painted behind the row once its size is known.
+                    let fill = ui.painter().add(egui::Shape::Noop);
+                    let row = ui.horizontal(|ui| {
                         if ui.checkbox(&mut on, "").changed() {
                             toggle = Some(t.id);
+                            picked = Some(t.id);
                         }
                         let label = match pos {
                             Some(0) => RichText::new(format!("{} ★", t.abbrev))
@@ -150,6 +185,9 @@ impl PresenterApp {
                                 t.books.len(),
                                 t.verse_count()
                             ));
+                        if r.clicked() || r.secondary_clicked() {
+                            picked = Some(t.id);
+                        }
                         r.context_menu(|ui| {
                             if ui.button("Make main translation").clicked() {
                                 make_primary = Some(t.id);
@@ -166,11 +204,17 @@ impl PresenterApp {
                                 .truncate(),
                         );
                     });
+                    if tr_sel == Some(t.id) {
+                        ui.painter().set(fill, egui::Shape::rect_filled(row.response.rect.expand2(vec2(2.0, 1.0)), 3.0, theme().surface_hover));
+                    }
                 }
                 if self.translations.is_empty() {
                     ui.label("Loading…");
                 }
             });
+        if picked.is_some() {
+            self.bible.tr_sel = picked;
+        }
         let mut changed = false;
         if let Some(id) = toggle {
             let sel = &mut self.lib.settings.bible_selection;
@@ -199,7 +243,7 @@ impl PresenterApp {
         ui.add_space(6.0);
         if ui
             .add_sized(
-                [180.0, 28.0],
+                [ui.available_width(), 28.0],
                 egui::Button::new(RichText::new("Import Bible…").strong()),
             )
             .clicked()
@@ -213,23 +257,8 @@ impl PresenterApp {
                 .add_filter("All files", &["*"])
                 .pick_files()
             {
-                if let Some(first) = paths.first() {
-                    let stem = first
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Bible")
-                        .to_owned();
-                    let abbrev: String = stem
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .take(5)
-                        .collect::<String>()
-                        .to_uppercase();
-                    self.bible.import = Some(ImportDialog {
-                        paths,
-                        name: stem,
-                        abbrev,
-                    });
+                if !paths.is_empty() {
+                    self.bible.import = Some(ImportDialog::from_paths(paths));
                 }
             }
         }
@@ -243,7 +272,8 @@ impl PresenterApp {
 
     fn passage_column(&mut self, ui: &mut egui::Ui, height: f32) -> bool {
         let mut rebuild = false;
-        section_header(ui, "PASSAGE");
+        let top = ui.cursor().min.y;
+        section_header(ui, "BOOKS");
         let r = ui.add(
             egui::TextEdit::singleline(&mut self.bible.reference)
                 .hint_text("e.g. John 3:16-17 then Enter")
@@ -276,7 +306,8 @@ impl PresenterApp {
         let primary = self.selected_translations().first().cloned();
         egui::ScrollArea::vertical()
             .id_salt("books")
-            .max_height(height * 0.5)
+            .max_height(height * 0.4)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 let numbers: Vec<(u16, String)> = match &primary {
                     Some(t) if !t.books.is_empty() => {
@@ -301,24 +332,35 @@ impl PresenterApp {
                 }
             });
         ui.add_space(4.0);
-        ui.label(RichText::new("Chapter").color(theme().text_muted));
+        let split = ui.cursor().min.y;
+        self.focus_pane(ui, pane_rect(ui, top, split - 2.0), Pane::BibleBooks);
+        section_header(ui, "CHAPTER");
         let chapters: Vec<u16> = primary
             .as_ref()
             .and_then(|t| t.book(self.bible.book))
             .map(|b| b.chapters.iter().map(|c| c.number).collect())
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            for c in chapters {
-                let b = egui::Button::new(c.to_string())
-                    .selected(c == self.bible.chapter)
-                    .min_size(vec2(30.0, 22.0));
-                if ui.add(b).clicked() {
-                    self.bible.chapter = c;
-                    self.bible.sel = None;
-                    rebuild = true;
-                }
-            }
-        });
+        // Scrolls once the chapter grid is taller than the space left in the column.
+        egui::ScrollArea::vertical()
+            .id_salt("chapters")
+            .max_height((ui.available_height() - 4.0).max(60.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for c in chapters {
+                        let b = egui::Button::new(c.to_string())
+                            .selected(c == self.bible.chapter)
+                            .min_size(vec2(30.0, 22.0));
+                        if ui.add(b).clicked() {
+                            self.bible.chapter = c;
+                            self.bible.sel = None;
+                            rebuild = true;
+                        }
+                    }
+                });
+            });
+        let bottom = ui.max_rect().max.y;
+        self.focus_pane(ui, pane_rect(ui, split + 2.0, bottom), Pane::BibleChapters);
         rebuild
     }
 
@@ -332,22 +374,12 @@ impl PresenterApp {
             end: u16::MAX,
         }
         .label(primary.as_deref());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(17.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut per = self.lib.settings.verses_per_slide;
-                if ui
-                    .add(egui::DragValue::new(&mut per).range(1..=6))
-                    .changed()
-                {
-                    self.lib.settings.verses_per_slide = per;
-                    self.mark_dirty();
-                    rebuild = true;
-                }
-                ui.label("Verses per slide");
-            });
-        });
-        let list_h = (ui.available_height() - 330.0).max(120.0);
+        // ---- Verses: chapter text, selection and word search ----
+        let top = ui.cursor().min.y;
+        section_header(ui, "VERSES");
+        ui.label(RichText::new(title).size(17.0).strong());
+        let results_h = if self.bible.results.is_empty() { 0.0 } else { 116.0 };
+        let list_h = (ui.available_height() - 400.0 - results_h).max(120.0);
         let shift = ui.input(|i| i.modifiers.shift);
         let mut show_now = false;
         egui::ScrollArea::vertical()
@@ -395,40 +427,10 @@ impl PresenterApp {
             self.go_live_scripture(0);
         }
         ui.label(
-            RichText::new("Click a verse · Shift+click for a range · double-click to show")
+            RichText::new("Click a verse · Shift+click for a range · double-click to show · Delete clears the selection")
                 .small()
                 .color(theme().text_muted),
         );
-        ui.horizontal(|ui| {
-            let n = self.bible.slides.len();
-            let show = widgets::primary_button("Show on screen");
-            if ui.add_enabled(n > 0, show).clicked() {
-                self.go_live_scripture(0);
-            }
-            if ui
-                .add_enabled(n > 0, egui::Button::new("Save as presentation"))
-                .clicked()
-            {
-                self.save_scripture_presentation();
-            }
-            ui.label(RichText::new(format!("{n} slide(s)")).color(theme().text_muted));
-        });
-        rebuild |= self.bible_theme_row(ui);
-        if let Some(s) = self.bible.slides.first() {
-            let w = ui.available_width().min(380.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(w, w * 9.0 / 16.0), Sense::hover());
-            let p = ui.painter().with_clip_rect(rect);
-            let bg = self
-                .bible
-                .background
-                .clone()
-                .or_else(|| self.live.background.current.clone())
-                .unwrap_or_else(|| self.lib.settings.default_background.clone());
-            compositor::paint_gradient_mesh(&p, rect, &bg, 1.0, 0.0);
-            compositor::paint_slide(&p, rect, s, 1.0, 1.0, Vec2::ZERO);
-            widgets::corner_mask(ui.painter(), rect, RADIUS_LG, theme().surface_app, true, true);
-            theme().shadow_preview.paint_ring(ui.painter(), rect, RADIUS_LG);
-        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let r = ui.add(
@@ -479,6 +481,57 @@ impl PresenterApp {
                 rebuild = true;
             }
         }
+        ui.add_space(6.0);
+        let split = ui.cursor().min.y;
+        self.focus_pane(ui, pane_rect(ui, top, split - 2.0), Pane::BibleVerses);
+
+        // ---- Output: how the passage is laid out and shown ----
+        ui.add_space(6.0);
+        section_header(ui, "OUTPUT");
+        ui.horizontal(|ui| {
+            let mut per = self.lib.settings.verses_per_slide;
+            if ui
+                .add(egui::DragValue::new(&mut per).range(1..=6))
+                .changed()
+            {
+                self.lib.settings.verses_per_slide = per;
+                self.mark_dirty();
+                rebuild = true;
+            }
+            ui.label("Verses per slide");
+        });
+        ui.horizontal(|ui| {
+            let n = self.bible.slides.len();
+            let show = widgets::primary_button("Show on screen");
+            if ui.add_enabled(n > 0, show).clicked() {
+                self.go_live_scripture(0);
+            }
+            if ui
+                .add_enabled(n > 0, egui::Button::new("Save as presentation"))
+                .clicked()
+            {
+                self.save_scripture_presentation();
+            }
+            ui.label(RichText::new(format!("{n} slide(s)")).color(theme().text_muted));
+        });
+        rebuild |= self.bible_theme_row(ui);
+        if let Some(s) = self.bible.slides.first() {
+            let w = ui.available_width().min(380.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(w, w * 9.0 / 16.0), Sense::hover());
+            let p = ui.painter().with_clip_rect(rect);
+            let bg = self
+                .bible
+                .background
+                .clone()
+                .or_else(|| self.live.background.current.clone())
+                .unwrap_or_else(|| self.lib.settings.default_background.clone());
+            compositor::paint_gradient_mesh(&p, rect, &bg, 1.0, 0.0);
+            compositor::paint_slide(&p, rect, s, 1.0, 1.0, Vec2::ZERO);
+            widgets::corner_mask(ui.painter(), rect, RADIUS_LG, theme().surface_app, true, true);
+            theme().shadow_preview.paint_ring(ui.painter(), rect, RADIUS_LG);
+        }
+        let bottom = ui.max_rect().max.y;
+        self.focus_pane(ui, pane_rect(ui, split + 2.0, bottom), Pane::BibleOutput);
         rebuild
     }
 
@@ -526,57 +579,71 @@ impl PresenterApp {
 
     pub(super) fn bible_dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
-        let mut start: Option<StoreCmd> = None;
+        let mut do_import = false;
         if let Some(d) = &mut self.bible.import {
+            let mut remove: Option<usize> = None;
             egui::Window::new("Import Bible")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("{} file(s) selected", d.paths.len()));
-                    for p in d.paths.iter().take(4) {
-                        ui.label(
-                            RichText::new(p.display().to_string())
-                                .small()
-                                .color(theme().text_muted),
-                        );
+                    ui.set_width(440.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() * 0.6)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, e) in d.entries.iter_mut().enumerate() {
+                                if import_entry_ui(ui, i, e) {
+                                    remove = Some(i);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                    ui.add_space(4.0);
+                    let missing = d.missing();
+                    if let Some(why) = &missing {
+                        ui.label(RichText::new(why).small().color(theme().text_muted));
                     }
-                    egui::Grid::new("imp").num_columns(2).show(ui, |ui| {
-                        ui.label("Name");
-                        ui.text_edit_singleline(&mut d.name);
-                        ui.end_row();
-                        ui.label("Short name");
-                        ui.text_edit_singleline(&mut d.abbrev);
-                        ui.end_row();
-                    });
-                    ui.label(
-                        RichText::new("The file format is detected automatically.")
-                            .small()
-                            .color(theme().text_muted),
-                    );
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Import").strong()).clicked() {
-                            let abbrev = if d.abbrev.trim().is_empty() {
-                                "BIB".to_owned()
-                            } else {
-                                d.abbrev.trim().to_owned()
-                            };
-                            start = Some(StoreCmd::ImportBibleFiles {
-                                paths: d.paths.clone(),
-                                name: d.name.trim().to_owned(),
-                                abbrev,
-                            });
+                        if ui
+                            .add_enabled(
+                                missing.is_none(),
+                                egui::Button::new(RichText::new("Import").strong()),
+                            )
+                            .clicked()
+                        {
+                            do_import = true;
                         }
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }
                     });
                 });
+            if let Some(i) = remove {
+                d.entries.remove(i);
+                if d.entries.is_empty() {
+                    close = true;
+                }
+            }
         }
-        if let Some(cmd) = start {
-            self.store.send(cmd);
-            self.imports_pending += 1;
-            close = true;
+        if do_import {
+            if let Some(d) = self.bible.import.take() {
+                for e in d.entries {
+                    let Ok((mut t, format)) = e.parsed else {
+                        continue;
+                    };
+                    if let Some(lang) = e.lang {
+                        bible::apply_book_names(&mut t, lang);
+                    }
+                    self.store.send(StoreCmd::ImportTranslation {
+                        translation: Box::new(t),
+                        format,
+                        name: e.name.trim().to_owned(),
+                        abbrev: e.abbrev.trim().to_owned(),
+                    });
+                    self.imports_pending += 1;
+                }
+            }
         }
         if close {
             self.bible.import = None;
@@ -627,4 +694,190 @@ impl PresenterApp {
             self.bible.rename = None;
         }
     }
+}
+
+/// Rectangle of a pane inside a Bible column, from `top` to `bottom`,
+/// with a little air so the highlight does not touch the content.
+fn pane_rect(ui: &egui::Ui, top: f32, bottom: f32) -> Rect {
+    let col = ui.max_rect();
+    Rect::from_min_max(pos2(col.min.x - 5.0, top - 4.0), pos2(col.max.x + 5.0, bottom.max(top + 20.0)))
+}
+
+impl ImportDialog {
+    /// Parse the chosen files up front so names and book languages can be reviewed.
+    /// USFM files (usually one per book) are joined into a single translation;
+    /// every other file becomes its own translation.
+    fn from_paths(paths: Vec<PathBuf>) -> Self {
+        use crate::bible::BibleImporter as _;
+        let mut entries = Vec::new();
+        let mut usfm: Vec<(PathBuf, String)> = Vec::new();
+        for p in paths {
+            let text = match std::fs::read(&p) {
+                Ok(bytes) => bible::decode_text(&bytes),
+                Err(err) => {
+                    entries.push(ImportEntry::new(&p, file_label(&p), Err(err.to_string())));
+                    continue;
+                }
+            };
+            if bible::UsfmImporter.sniff(&text) {
+                usfm.push((p, text));
+            } else {
+                let parsed = bible::import_any(&text).map_err(|e| e.to_string());
+                entries.push(ImportEntry::new(&p, file_label(&p), parsed));
+            }
+        }
+        if let Some((first, _)) = usfm.first() {
+            let label = if usfm.len() == 1 {
+                file_label(first)
+            } else {
+                format!("{} USFM files", usfm.len())
+            };
+            let joined = usfm
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let parsed = bible::import_any(&joined).map_err(|e| e.to_string());
+            // Several per-book files: the folder usually names the translation.
+            let name_from = match first.parent() {
+                Some(dir) if usfm.len() > 1 => dir.to_path_buf(),
+                _ => first.clone(),
+            };
+            entries.insert(0, ImportEntry::new(&name_from, label, parsed));
+        }
+        ImportDialog { entries }
+    }
+
+    /// What still needs filling in before Import can run (None = ready).
+    fn missing(&self) -> Option<String> {
+        if !self.entries.iter().any(|e| e.parsed.is_ok()) {
+            return Some("None of the files can be imported.".into());
+        }
+        let mut need: Vec<&str> = Vec::new();
+        for e in self.entries.iter().filter(|e| e.parsed.is_ok()) {
+            if e.name.trim().is_empty() && !need.contains(&"a name") {
+                need.push("a name");
+            }
+            if e.abbrev.trim().is_empty() && !need.contains(&"a short name") {
+                need.push("a short name");
+            }
+            if e.needs_language()
+                && e.lang.is_none()
+                && !need.contains(&"a book names language")
+            {
+                need.push("a book names language");
+            }
+        }
+        if need.is_empty() {
+            None
+        } else {
+            Some(format!("Still missing: {}.", need.join(", ")))
+        }
+    }
+}
+
+impl ImportEntry {
+    fn new(
+        name_from: &std::path::Path,
+        label: String,
+        parsed: Result<(BibleTranslation, &'static str), String>,
+    ) -> Self {
+        let stem = name_from
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Bible")
+            .to_owned();
+        let abbrev: String = stem
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(5)
+            .collect::<String>()
+            .to_uppercase();
+        let name = match &parsed {
+            Ok((t, _)) if !t.name.trim().is_empty() => t.name.trim().to_owned(),
+            _ => stem,
+        };
+        ImportEntry {
+            label,
+            parsed,
+            name,
+            abbrev,
+            lang: None,
+        }
+    }
+
+    fn needs_language(&self) -> bool {
+        matches!(&self.parsed, Ok((t, _)) if t.generic_names)
+    }
+}
+
+fn file_label(p: &std::path::Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// One file's card in the import dialog. Returns true when it should be removed.
+fn import_entry_ui(ui: &mut egui::Ui, idx: usize, e: &mut ImportEntry) -> bool {
+    let mut remove = false;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&e.label).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Leave this file out")
+                    .clicked()
+                {
+                    remove = true;
+                }
+            });
+        });
+        let (books, verses, format) = match &e.parsed {
+            Ok((t, f)) => (t.books.len(), t.verse_count(), *f),
+            Err(err) => {
+                ui.label(
+                    RichText::new(format!("Can't be imported ({err}); it will be skipped."))
+                        .small()
+                        .color(theme().status_live),
+                );
+                return;
+            }
+        };
+        ui.label(
+            RichText::new(format!("{format} · {books} books · {verses} verses"))
+                .small()
+                .color(theme().text_muted),
+        );
+        let needs_lang = e.needs_language();
+        egui::Grid::new(("imp", idx)).num_columns(2).show(ui, |ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(300.0));
+            ui.end_row();
+            ui.label("Short name");
+            ui.add(egui::TextEdit::singleline(&mut e.abbrev).desired_width(300.0));
+            ui.end_row();
+            if needs_lang {
+                ui.label("Book names");
+                egui::ComboBox::from_id_salt(("imp_lang", idx))
+                    .width(300.0)
+                    .selected_text(e.lang.map(|l| l.label()).unwrap_or("Choose a language…"))
+                    .show_ui(ui, |ui| {
+                        for l in bible::BookLanguage::ALL {
+                            ui.selectable_value(&mut e.lang, Some(l), l.label());
+                        }
+                    });
+                ui.end_row();
+            }
+        });
+        if needs_lang {
+            ui.label(
+                RichText::new("This file numbers its books instead of naming them.")
+                    .small()
+                    .color(theme().text_muted),
+            );
+        }
+    });
+    remove
 }

@@ -195,18 +195,8 @@ impl PresenterApp {
                     self.apply_slide_action(pid, SlideAction::Duplicate(self.sel_slide));
                 }
             }
-            Delete => {
-                if self.mode == Mode::Edit && !self.edit_focus_slides {
-                    // In the editor Delete removes the focused element of the slide…
-                    self.delete_selected_element();
-                } else if self.mode == Mode::Edit {
-                    // …or, when the editor's slide list has focus, the slide.
-                    self.delete_slide();
-                } else {
-                    // Show view: whatever pane was clicked last.
-                    self.delete_focused();
-                }
-            }
+            // Whatever is selected in the pane clicked last.
+            Delete => self.delete_in_pane(),
             DeleteSlide => self.delete_slide(),
             Search => {
                 self.search_open = true;
@@ -518,13 +508,19 @@ impl PresenterApp {
         let (title, detail) = match &pending {
             PendingDelete::Presentation(_, n) => (format!("Delete \"{n}\" from the library?"), "It will also be removed from every playlist."),
             PendingDelete::Playlist(_, n) => (format!("Delete the playlist \"{n}\"?"), "The songs and presentations stay in the library."),
+            PendingDelete::Translation(_, n) => (format!("Delete the translation \"{n}\"?"), "Its text is removed from this computer."),
         };
+        let undoable = !matches!(pending, PendingDelete::Translation(..));
         let mut decision: Option<bool> = None;
         egui::Window::new("Delete").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_width(320.0);
             ui.label(RichText::new(title).strong());
             ui.label(RichText::new(detail).small().color(theme().text_muted));
-            ui.label(RichText::new("You can undo this with Ctrl+Z.").small().color(theme().text_muted));
+            if undoable {
+                ui.label(RichText::new("You can undo this with Ctrl+Z.").small().color(theme().text_muted));
+            } else {
+                ui.label(RichText::new("This cannot be undone.").small().color(theme().text_muted));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -557,6 +553,10 @@ impl PresenterApp {
                         self.apply_lib_action(LibAction::DeletePlaylist(id));
                         self.show_focus = ShowFocus::None;
                     }
+                    PendingDelete::Translation(id, _) => {
+                        self.store.send(StoreCmd::DeleteTranslation(id));
+                        self.bible.tr_sel = None;
+                    }
                 }
             }
             Some(false) => self.confirm_delete = None,
@@ -572,7 +572,7 @@ impl PresenterApp {
             .cloned();
     }
 
-    fn delete_slide(&mut self) {
+    pub(super) fn delete_slide(&mut self) {
         if let Some(pid) = self.sel_pres {
             self.apply_slide_action(pid, SlideAction::Delete(self.sel_slide));
         }

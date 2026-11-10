@@ -79,7 +79,7 @@ impl PresenterApp {
 
     fn library_results(&self, ui: &mut egui::Ui, pick: &mut Option<SearchPick>) {
         let q = self.search_query.trim().to_lowercase();
-        if q.is_empty() && row(ui, "-- Blank --", "Default", false).clicked() {
+        if q.is_empty() && row(ui, "-- Blank --", "Default", false, false).clicked() {
             *pick = Some(SearchPick::Blank);
         }
         let mut list: Vec<&Presentation> = self.lib.presentations.iter().collect();
@@ -96,7 +96,8 @@ impl PresenterApp {
                 PresentationKind::Scripture => "Scripture",
                 PresentationKind::Theme => "Themes",
             };
-            let r = row(ui, &p.name, folder, self.sel_pres == Some(p.id));
+            let r = row(ui, &p.name, folder, self.sel_pres == Some(p.id), true);
+            r.dnd_set_drag_payload(DragPres(p.id));
             let r = if text_hit { r.on_hover_text("Matched in the slide text") } else { r };
             if r.clicked() {
                 *pick = Some(SearchPick::Presentation(p.id));
@@ -115,7 +116,7 @@ impl PresenterApp {
         }
         for (vr, text) in &self.search_bible_results {
             let label = vr.label(primary.as_deref());
-            let r = row(ui, text, &label, false);
+            let r = row(ui, text, &label, false, false);
             if r.clicked() {
                 *pick = Some(SearchPick::Verse(*vr));
             }
@@ -197,8 +198,9 @@ pub(super) enum SearchPick {
     Verse(VerseRef),
 }
 
-fn row(ui: &mut egui::Ui, left: &str, right: &str, selected: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+fn row(ui: &mut egui::Ui, left: &str, right: &str, selected: bool, draggable: bool) -> egui::Response {
+    let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), sense);
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if selected {
         p.rect_filled(rect, CornerRadius::same(RADIUS_SM as u8), theme().accent_tint);

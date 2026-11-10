@@ -132,6 +132,7 @@ impl PresenterApp {
         let mut action: Option<LibAction> = None;
         let mut renamed: Option<(u8, u64, String)> = None;
         let over_left = ui.ui_contains_pointer();
+        let mut dropped_on: Option<String> = None;
 
         if widgets::section_header(ui, "Library", true).on_hover_text("New presentation").clicked() {
             action = Some(LibAction::NewPresentation);
@@ -209,7 +210,14 @@ impl PresenterApp {
                 }
                 continue;
             }
-            let r = Row::new(lead, &pl.name).selected(sel).show(ui);
+            let dragging_pres = egui::DragAndDrop::has_payload_of_type::<DragPres>(ui.ctx());
+            let hover_rect = ui.available_rect_before_wrap();
+            let over = dragging_pres && ui.rect_contains_pointer(Rect::from_min_size(hover_rect.min, vec2(hover_rect.width(), 34.0)));
+            let r = Row::new(lead, &pl.name).selected(sel).drop_target(over).show(ui);
+            if let Some(d) = r.dnd_release_payload::<DragPres>() {
+                action = Some(LibAction::AddToPlaylist(pl.id, d.0));
+                dropped_on = Some(pl.name.clone());
+            }
             if r.clicked() {
                 self.rename.row_clicked(ui, rename::PLAYLIST, pl.id, &pl.name, sel);
                 action = Some(LibAction::SelectPlaylist(pl.id));
@@ -316,7 +324,9 @@ impl PresenterApp {
                                 let r = Row::new(Lead::Icon(kind_icon(p.kind)), &p.name)
                                     .state(if row_selected { RowState::Active } else { RowState::Default })
                                     .live(live)
+                                    .draggable(true)
                                     .show(ui);
+                                r.dnd_set_drag_payload(DragPres(p.id));
                                 if r.clicked() {
                                     picked_item = Some(*idx);
                                     action = Some(LibAction::Select(p.id));
@@ -417,6 +427,28 @@ impl PresenterApp {
         if let Some(a) = action {
             self.apply_lib_action(a);
         }
+        if let Some(name) = dropped_on {
+            self.notify(format!("Added to \"{name}\""));
+        }
+    }
+
+    /// While a presentation is being dragged (from the library list or the
+    /// search popup), its name follows the pointer.
+    pub(super) fn drag_ghost(&self, ctx: &egui::Context) {
+        let Some(d) = egui::DragAndDrop::payload::<DragPres>(ctx) else {
+            return;
+        };
+        let (Some(pos), Some(p)) = (ctx.pointer_hover_pos(), self.lib.presentation(d.0)) else {
+            return;
+        };
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let t = theme();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_ghost")));
+        let g = painter.layout_no_wrap(p.name.clone(), ui::fonts::body(), t.text_primary);
+        let rect = Rect::from_min_size(pos + vec2(14.0, 10.0), g.size() + vec2(2.0 * SPACE_2_5, 2.0 * SPACE_1_5));
+        painter.rect_filled(rect, CornerRadius::same(RADIUS_MD as u8), t.surface_hover);
+        painter.rect_stroke(rect, CornerRadius::same(RADIUS_MD as u8), egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        painter.galley(rect.min + vec2(SPACE_2_5, SPACE_1_5), g, t.text_primary);
     }
 
     pub(super) fn apply_lib_action(&mut self, a: LibAction) {
@@ -897,6 +929,10 @@ impl PresenterApp {
 }
 
 /// The list icon for each kind of library item.
+/// Drag-and-drop payload: a presentation (by id) on its way into a playlist.
+#[derive(Clone, Copy)]
+pub(super) struct DragPres(pub u64);
+
 pub(super) fn kind_icon(kind: PresentationKind) -> Icon {
     match kind {
         PresentationKind::Song => Icon::Music,
