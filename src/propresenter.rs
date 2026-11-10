@@ -565,6 +565,8 @@ pub struct PpSlide {
     pub color: Option<[u8; 3]>,
     pub texts: Vec<TextHit>,
     pub notes: String,
+    /// Background colour when the slide draws one (None = transparent).
+    pub background: Option<[u8; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -574,6 +576,8 @@ pub struct PpPresentation {
     pub slides: Vec<PpSlide>,
     pub arrangements: Vec<(String, Vec<String>)>,
     pub active_arrangement: Option<String>,
+    /// Presentation-wide background colour, when enabled in ProPresenter.
+    pub background: Option<[u8; 4]>,
 }
 
 /// Which top-level field holds the repeated messages with the most RTF texts.
@@ -631,15 +635,15 @@ pub fn parse_presentation(bytes: &[u8], file_stem: &str) -> Option<PpPresentatio
     let name = direct_str(&top, 3).filter(|s| !is_uuid(s)).unwrap_or(file_stem).to_owned();
     let cue_num = richest_repeated(&top);
     // Cues in file order with their uuids.
-    let mut cues: Vec<(Option<String>, Vec<TextHit>)> = Vec::new();
+    let mut cues: Vec<(Option<String>, Vec<TextHit>, Option<[u8; 4]>)> = Vec::new();
     if let Some(n) = cue_num {
         for f in top.iter().filter(|f| f.num == n) {
             let Some(b) = bytes_of(f) else { continue };
             let uuid = parse_msg(b).and_then(|fs| fs.iter().find(|x| x.num == 1).and_then(bytes_of).and_then(uuid_msg));
-            cues.push((uuid, text_hits(b)));
+            cues.push((uuid, text_hits(b), slide_background(b)));
         }
     }
-    let cue_ids: HashSet<String> = cues.iter().filter_map(|(u, _)| u.clone()).collect();
+    let cue_ids: HashSet<String> = cues.iter().filter_map(|(u, _, _)| u.clone()).collect();
     // Groups: repeated elements referencing cue uuids.
     struct G {
         name: String,
@@ -689,28 +693,36 @@ pub fn parse_presentation(bytes: &[u8], file_stem: &str) -> Option<PpPresentatio
     }
     let active_arrangement = top.iter().filter_map(bytes_of).filter_map(uuid_msg).find_map(|u| arr_ids.get(&u).cloned());
     // Slides: groups in order, each with its cues; cues outside any group follow.
-    let by_id: HashMap<String, usize> = cues.iter().enumerate().filter_map(|(i, (u, _))| u.clone().map(|u| (u, i))).collect();
+    let by_id: HashMap<String, usize> = cues.iter().enumerate().filter_map(|(i, (u, _, _))| u.clone().map(|u| (u, i))).collect();
     let mut used = vec![false; cues.len()];
     let mut slides = Vec::new();
-    let make = |hits: &[TextHit], group: &str, color: Option<[u8; 3]>| -> PpSlide {
+    let make = |hits: &[TextHit], background: Option<[u8; 4]>, group: &str, color: Option<[u8; 3]>| -> PpSlide {
         let (on, off): (Vec<TextHit>, Vec<TextHit>) = hits.iter().cloned().partition(|h| h.bounds.is_some());
         let notes = off.iter().map(|h| h.rtf.text.clone()).filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n");
-        PpSlide { group: group.to_owned(), color, texts: on, notes }
+        PpSlide { group: group.to_owned(), color, texts: on, notes, background }
     };
     for g in &groups {
         for cid in &g.cues {
             if let Some(&i) = by_id.get(cid) {
                 used[i] = true;
-                slides.push(make(&cues[i].1, &g.name, g.color));
+                slides.push(make(&cues[i].1, cues[i].2, &g.name, g.color));
             }
         }
     }
-    for (i, (_, hits)) in cues.iter().enumerate() {
+    for (i, (_, hits, bg)) in cues.iter().enumerate() {
         if !used[i] {
-            slides.push(make(hits, "Slide", None));
+            slides.push(make(hits, *bg, "Slide", None));
         }
     }
-    Some(PpPresentation { file_stem: file_stem.to_owned(), name, slides, arrangements, active_arrangement })
+    // `Background background = 8 { Color color = 1; …; bool is_enabled = 3 }`
+    let background = top.iter().find(|f| f.num == 8).and_then(bytes_of).and_then(parse_msg).and_then(|bg| {
+        let enabled = bg.iter().any(|x| x.num == 3 && varint_of(x) == Some(1));
+        if !enabled {
+            return None;
+        }
+        bg.iter().find(|x| x.num == 1).and_then(bytes_of).and_then(rgba_of).filter(|c| c[3] > 0)
+    });
+    Some(PpPresentation { file_stem: file_stem.to_owned(), name, slides, arrangements, active_arrangement, background })
 }
 
 // ---------------------------------------------------------------------------
@@ -870,6 +882,20 @@ fn slide_background(b: &[u8]) -> Option<[u8; 4]> {
     slide.iter().find(|x| x.num == 5).and_then(bytes_of).and_then(rgba_of).filter(|c| c[3] > 0)
 }
 
+/// Splits a slide's on-canvas elements into its main text (the first element with
+/// text) and the other elements worth keeping (front first): further text boxes,
+/// and filled or picture/video boxes without text. Empty unfilled boxes are dropped.
+fn split_hits(hits: &[TextHit]) -> Option<(TextHit, Vec<TextHit>)> {
+    let main = hits.iter().position(|h| !h.rtf.text.trim().is_empty()).or(if hits.is_empty() { None } else { Some(0) })?;
+    let others = hits
+        .iter()
+        .enumerate()
+        .filter(|(j, h)| *j != main && (!h.rtf.text.trim().is_empty() || h.el.fill.is_some() || h.el.media.is_some()))
+        .map(|(_, h)| h.clone())
+        .collect();
+    Some((hits[main].clone(), others))
+}
+
 pub fn parse_theme(bytes: &[u8], name: &str) -> Option<PpTheme> {
     let top = parse_msg(bytes)?;
     let mut slides = Vec::new();
@@ -879,11 +905,8 @@ pub fn parse_theme(bytes: &[u8], name: &str) -> Option<PpTheme> {
                 let Some(b) = bytes_of(f) else { continue };
                 let label = parse_msg(b).and_then(|fs| direct_str(&fs, 2).filter(|s| !is_uuid(s)).map(str::to_owned)).unwrap_or_else(|| format!("Slide {}", i + 1));
                 let hits: Vec<TextHit> = text_hits(b).into_iter().filter(|h| h.bounds.is_some()).collect();
-                // The look comes from the first element with text; empty filled boxes are shapes.
-                let main = hits.iter().position(|h| !h.rtf.text.trim().is_empty()).or(if hits.is_empty() { None } else { Some(0) });
-                let Some(main) = main else { continue };
-                let shapes = hits.iter().enumerate().filter(|(j, h)| *j != main && (!h.rtf.text.trim().is_empty() || h.el.fill.is_some() || h.el.media.is_some())).map(|(_, h)| h.clone()).collect();
-                slides.push(PpThemeSlide { label, hit: hits[main].clone(), background: slide_background(b), shapes });
+                let Some((hit, shapes)) = split_hits(&hits) else { continue };
+                slides.push(PpThemeSlide { label, hit, background: slide_background(b), shapes });
             }
         }
         None => return None,
@@ -1172,12 +1195,9 @@ pub fn to_presentation(p: &PpPresentation, library: &str) -> Presentation {
     });
     let mut slides = Vec::new();
     for s in &p.slides {
-        let mut texts = s.texts.iter();
-        let main = texts.next();
-        let elements = texts
-            .map(|h| Element { name: "Text".into(), kind: ElementKind::Text, text: h.rtf.text.clone(), style: style_of(h), ..Default::default() })
-            .rev()
-            .collect();
+        let split = split_hits(&s.texts);
+        let main = split.as_ref().map(|(m, _)| m);
+        let (elements, media_bg) = split.as_ref().map(|(_, others)| slide_content(others)).unwrap_or_default();
         slides.push(Slide {
             id: 0,
             text: main.map(|h| h.rtf.text.clone()).unwrap_or_default(),
@@ -1186,7 +1206,9 @@ pub fn to_presentation(p: &PpPresentation, library: &str) -> Presentation {
             notes: s.notes.clone(),
             footer: String::new(),
             parallel: Vec::new(),
-            background: None,
+            // ProPresenter slides without a background are transparent: the theme or
+            // whatever is on the background layer shows through.
+            background: media_bg.or_else(|| s.background.map(|c| Background::Solid(Rgba(c)))),
             enabled: true,
             style: main.map(style_of),
             elements,
@@ -1197,7 +1219,7 @@ pub fn to_presentation(p: &PpPresentation, library: &str) -> Presentation {
     Presentation {
         name: p.name.clone(),
         kind: if is_song { PresentationKind::Song } else { PresentationKind::Presentation },
-        background: Some(Background::Solid(Rgba::rgb(0, 0, 0))),
+        background: p.background.map(|c| Background::Solid(Rgba(c))),
         slides,
         folder: library.to_owned(),
         arrangements,
@@ -1237,45 +1259,52 @@ fn covers_canvas(h: &TextHit) -> bool {
     x <= tol && y <= tol && x + w >= PP_W - tol && y + h_ >= PP_H - tol && h.el.opacity.unwrap_or(1.0) >= 0.999
 }
 
+/// Elements for a slide's further boxes (front first), plus the background taken
+/// from a full-screen picture/video at the very back.
+fn slide_content(shapes: &[TextHit]) -> (Vec<Element>, Option<Background>) {
+    // A full-screen picture/video at the very back becomes the slide background.
+    let mut shapes: Vec<&TextHit> = shapes.iter().collect();
+    let media_bg = match shapes.last() {
+        Some(h) if h.rtf.text.trim().is_empty() && covers_canvas(h) => h.el.media.as_ref().map(media_background),
+        _ => None,
+    };
+    if media_bg.is_some() {
+        shapes.pop();
+    }
+    let elements = shapes
+        .into_iter()
+        .map(|h| {
+            if let (Some(m), true) = (&h.el.media, h.rtf.text.trim().is_empty()) {
+                let mut style = style_of(h);
+                style.uppercase = false;
+                style.box_fill = None;
+                let name = Path::new(&m.path.replace('\\', "/")).file_stem().and_then(|n| n.to_str()).unwrap_or("Media").to_owned();
+                let source = if m.video { MediaSource::Video(m.path.clone()) } else { MediaSource::Image(m.path.clone()) };
+                return Element { name: if h.el.name.is_empty() { name } else { h.el.name.clone() }, kind: ElementKind::Media { source }, style, ..Default::default() };
+            }
+            if !h.rtf.text.trim().is_empty() {
+                return Element { name: if h.el.name.is_empty() { "Text".into() } else { h.el.name.clone() }, kind: ElementKind::Text, text: h.rtf.text.clone(), style: style_of(h), ..Default::default() };
+            }
+            let mut style = style_of(h);
+            style.uppercase = false;
+            Element {
+                name: if h.el.name.is_empty() { "Rectangle".into() } else { h.el.name.clone() },
+                kind: ElementKind::Shape { shape: ShapeKind::Rectangle, sides: 4 },
+                style,
+                ..Default::default()
+            }
+        })
+        .collect();
+    (elements, media_bg)
+}
+
 pub fn theme_to_presentation(t: &PpTheme) -> Presentation {
     let slides = t
         .slides
         .iter()
         .map(|ts| {
             let hit = &ts.hit;
-            // A full-screen picture/video at the very back becomes the slide background.
-            let mut shapes: Vec<&TextHit> = ts.shapes.iter().collect();
-            let media_bg = match shapes.last() {
-                Some(h) if h.rtf.text.trim().is_empty() && covers_canvas(h) => h.el.media.as_ref().map(media_background),
-                _ => None,
-            };
-            if media_bg.is_some() {
-                shapes.pop();
-            }
-            let elements = shapes
-                .into_iter()
-                .map(|h| {
-                    if let (Some(m), true) = (&h.el.media, h.rtf.text.trim().is_empty()) {
-                        let mut style = style_of(h);
-                        style.uppercase = false;
-                        style.box_fill = None;
-                        let name = Path::new(&m.path.replace('\\', "/")).file_stem().and_then(|n| n.to_str()).unwrap_or("Media").to_owned();
-                        let source = if m.video { MediaSource::Video(m.path.clone()) } else { MediaSource::Image(m.path.clone()) };
-                        return Element { name: if h.el.name.is_empty() { name } else { h.el.name.clone() }, kind: ElementKind::Media { source }, style, ..Default::default() };
-                    }
-                    if !h.rtf.text.trim().is_empty() {
-                        return Element { name: if h.el.name.is_empty() { "Text".into() } else { h.el.name.clone() }, kind: ElementKind::Text, text: h.rtf.text.clone(), style: style_of(h), ..Default::default() };
-                    }
-                    let mut style = style_of(h);
-                    style.uppercase = false;
-                    Element {
-                        name: if h.el.name.is_empty() { "Rectangle".into() } else { h.el.name.clone() },
-                        kind: ElementKind::Shape { shape: ShapeKind::Rectangle, sides: 4 },
-                        style,
-                        ..Default::default()
-                    }
-                })
-                .collect();
+            let (elements, media_bg) = slide_content(&ts.shapes);
             Slide {
                 id: 0,
                 text: if hit.rtf.text.trim().is_empty() { "Sample text".into() } else { hit.rtf.text.clone() },
@@ -1522,6 +1551,9 @@ pub mod tests {
         assert_eq!(m.kind, PresentationKind::Song);
         assert_eq!(m.folder, "Canciones");
         assert!((m.slides[0].style.as_ref().unwrap().box_rect[0] - 160.0 / 1920.0).abs() < 1e-5);
+        // No background in the file: no black background added.
+        assert!(m.background.is_none());
+        assert!(m.slides.iter().all(|s| s.background.is_none()));
     }
 
     pub fn sample_playlist() -> Vec<u8> {

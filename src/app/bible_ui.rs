@@ -151,6 +151,10 @@ impl PresenterApp {
         let mut rename: Option<(i64, String, String)> = None;
         let mut picked: Option<i64> = None;
         let tr_sel = self.bible.tr_sel;
+        // Row whose options are open, shown inline: a context menu inside this
+        // popup would close the popup itself. The bool is "delete armed".
+        let opts_id = ui.make_persistent_id("tr_row_options");
+        let mut opts: Option<(i64, bool)> = ui.data(|d| d.get_temp(opts_id));
         egui::ScrollArea::vertical()
             .id_salt("tr")
             .max_height(height * 0.55)
@@ -188,17 +192,12 @@ impl PresenterApp {
                         if r.clicked() || r.secondary_clicked() {
                             picked = Some(t.id);
                         }
-                        r.context_menu(|ui| {
-                            if ui.button("Make main translation").clicked() {
-                                make_primary = Some(t.id);
-                            }
-                            if ui.button("Rename…").clicked() {
-                                rename = Some((t.id, t.name.clone(), t.abbrev.clone()));
-                            }
-                            if ui.button("Delete").clicked() {
-                                delete = Some(t.id);
-                            }
-                        });
+                        if r.secondary_clicked() {
+                            opts = match opts {
+                                Some((id, _)) if id == t.id => None,
+                                _ => Some((t.id, false)),
+                            };
+                        }
                         ui.add(
                             egui::Label::new(RichText::new(&t.name).small().color(theme().text_muted))
                                 .truncate(),
@@ -207,11 +206,44 @@ impl PresenterApp {
                     if tr_sel == Some(t.id) {
                         ui.painter().set(fill, egui::Shape::rect_filled(row.response.rect.expand2(vec2(2.0, 1.0)), 3.0, theme().surface_hover));
                     }
+                    if let Some((id, armed)) = opts.filter(|(id, _)| *id == t.id) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(22.0);
+                            if pos != Some(0) && ui.small_button("Make main").clicked() {
+                                make_primary = Some(id);
+                                opts = None;
+                            }
+                            if ui.small_button("Rename…").clicked() {
+                                rename = Some((id, t.name.clone(), t.abbrev.clone()));
+                                opts = None;
+                            }
+                            if armed {
+                                let b = egui::Button::new(RichText::new("Confirm delete").small().color(egui::Color32::WHITE))
+                                    .fill(egui::Color32::from_rgb(170, 45, 45));
+                                if ui.add(b).clicked() {
+                                    delete = Some(id);
+                                    opts = None;
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    opts = Some((id, false));
+                                }
+                            } else if ui.small_button("Delete").clicked() {
+                                opts = Some((id, true));
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
                 }
                 if self.translations.is_empty() {
                     ui.label("Loading…");
                 }
             });
+        ui.data_mut(|d| match opts {
+            Some(o) => {
+                d.insert_temp(opts_id, o);
+            }
+            None => d.remove::<(i64, bool)>(opts_id),
+        });
         if picked.is_some() {
             self.bible.tr_sel = picked;
         }

@@ -145,7 +145,13 @@ impl PresenterApp {
         ];
         for (kind, name) in folders {
             let sel = self.left_sel == LeftSel::Folder(kind);
-            if Row::new(Lead::Tile(Tile::Brand, Icon::Slides), name).selected(sel).show(ui).clicked() {
+            // Songs and Scripture show the same icon as the items listed inside them.
+            let icon = match kind {
+                Some(PresentationKind::Song) => Icon::Music,
+                Some(PresentationKind::Scripture) => Icon::Bible,
+                _ => Icon::Slides,
+            };
+            if Row::new(Lead::Tile(Tile::Brand, icon), name).selected(sel).show(ui).clicked() {
                 self.rename.row_double_clicked();
                 self.left_sel = LeftSel::Folder(kind);
                 self.sel_item = None;
