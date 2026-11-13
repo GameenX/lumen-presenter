@@ -263,6 +263,102 @@ pub enum MediaSource {
     Background(Background),
 }
 
+// ---------------------------------------------------------------------------
+// Media paths from imported files
+// ---------------------------------------------------------------------------
+
+/// True when `p` names a file on a local drive (`C:\…`), so opening it cannot
+/// reach another computer. Rejected: network shares (`\\host\share\…`,
+/// `//host/…`), device and `\\?\UNC\` paths, URLs (`http://…`) and relative
+/// paths. An empty path (nothing to open) counts as local.
+///
+/// Used where paths come from files other people made (ProPresenter imports,
+/// library backups): just checking whether such a path exists would make
+/// Windows connect to that computer and send the user's sign-in hash.
+/// Media the operator picks with a file dialog is not checked.
+pub fn is_local_media_path(p: &str) -> bool {
+    if p.is_empty() {
+        return true;
+    }
+    if p.contains("://") {
+        return false;
+    }
+    let path = std::path::Path::new(p);
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(path.components().next(), Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            && path.is_absolute()
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute() && !p.starts_with("//")
+    }
+}
+
+impl Background {
+    /// Image/video backgrounds whose path is not local become `NONE`.
+    /// Returns true if something was removed.
+    pub fn drop_non_local_media(&mut self) -> bool {
+        match self {
+            Background::Image { path } | Background::Video { path } if !is_local_media_path(path) => {
+                *self = Background::NONE;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Presentation {
+    /// Removes every media reference that is not a local file (see
+    /// [`is_local_media_path`]). Returns how many were removed.
+    pub fn drop_non_local_media(&mut self) -> usize {
+        let mut n = 0;
+        if self.background.as_mut().is_some_and(Background::drop_non_local_media) {
+            self.background = None;
+            n += 1;
+        }
+        for s in &mut self.slides {
+            if s.background.as_mut().is_some_and(Background::drop_non_local_media) {
+                s.background = None;
+                n += 1;
+            }
+            let before = s.elements.len();
+            s.elements.retain_mut(|e| match &mut e.kind {
+                ElementKind::Media { source: MediaSource::Image(p) | MediaSource::Video(p) } => is_local_media_path(p),
+                ElementKind::Media { source: MediaSource::Background(b) } => !b.drop_non_local_media(),
+                _ => true,
+            });
+            n += before - s.elements.len();
+        }
+        n
+    }
+}
+
+impl Library {
+    /// [`Presentation::drop_non_local_media`] over the whole library, plus media
+    /// bin items, audio items and the default background. Ids are kept (cleared
+    /// items stay in their playlists, just empty). Returns how many were removed.
+    pub fn drop_non_local_media(&mut self) -> usize {
+        let mut n: usize = self.presentations.iter_mut().chain(self.themes.iter_mut()).map(Presentation::drop_non_local_media).sum();
+        for m in &mut self.media {
+            n += m.background.drop_non_local_media() as usize;
+        }
+        for a in &mut self.audio {
+            if !is_local_media_path(&a.path) {
+                a.path.clear();
+                n += 1;
+            }
+        }
+        if self.settings.default_background.drop_non_local_media() {
+            self.settings.default_background = Background::Solid(Rgba::rgb(0, 0, 0));
+            n += 1;
+        }
+        n
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ShapeKind {
     Rectangle,
@@ -1413,5 +1509,79 @@ mod tests {
 pub fn apply_extra_text_styles(elements: &mut [Element], extra: &[TextStyle]) {
     for (el, st) in elements.iter_mut().filter(|e| matches!(e.kind, ElementKind::Text)).zip(extra) {
         el.style = st.clone();
+    }
+}
+
+#[cfg(test)]
+mod media_path_tests {
+    use super::*;
+
+    #[test]
+    fn local_media_paths() {
+        assert!(is_local_media_path(""));
+        assert!(!is_local_media_path("http://host/v.mp4"));
+        assert!(!is_local_media_path("file://host/share/a.png"));
+        assert!(!is_local_media_path("relative/a.png"));
+        #[cfg(windows)]
+        {
+            assert!(is_local_media_path(r"C:\Users\me\Pictures\a.png"));
+            assert!(is_local_media_path("D:/media/v.mp4"));
+            assert!(is_local_media_path(r"\\?\C:\media\a.png"));
+            assert!(!is_local_media_path(r"\\host\share\a.png"));
+            assert!(!is_local_media_path("//host/share/a.png"));
+            assert!(!is_local_media_path(r"\\?\UNC\host\share\a.png"));
+            assert!(!is_local_media_path(r"\\.\pipe\x"));
+            assert!(!is_local_media_path("C:a.png"));
+            assert!(!is_local_media_path(r"\a.png"));
+        }
+    }
+
+    /// A library backup pointing media at a network share or web address loses
+    /// those links; local ones and everything else stay.
+    #[test]
+    fn backup_drops_network_media() {
+        let unc = || r"\\attacker.invalid\share\x.png".to_string();
+        let local = if cfg!(windows) { r"C:\media\ok.png" } else { "/media/ok.png" };
+        let mut lib = Library::default();
+        let slide = |bg: Option<Background>, els: Vec<Element>| Slide {
+            id: 1,
+            text: String::new(),
+            group: String::new(),
+            group_color: Rgba::rgb(0, 0, 0),
+            notes: String::new(),
+            footer: String::new(),
+            parallel: Vec::new(),
+            background: bg,
+            enabled: true,
+            style: None,
+            elements: els,
+            text_build: BuildPair::default(),
+        };
+        let media_el = |s: MediaSource| Element { kind: ElementKind::Media { source: s }, ..Default::default() };
+        lib.presentations.push(Presentation {
+            background: Some(Background::Video { path: "http://attacker.invalid/v.mp4".into() }),
+            slides: vec![
+                slide(Some(Background::Image { path: unc() }), vec![media_el(MediaSource::Image(unc())), media_el(MediaSource::Image(local.into()))]),
+                slide(Some(Background::Image { path: local.into() }), vec![media_el(MediaSource::Background(Background::Video { path: unc() }))]),
+            ],
+            ..Default::default()
+        });
+        lib.media.push(MediaItem { id: 7, name: "m".into(), background: Background::Image { path: unc() } });
+        lib.audio.push(AudioItem { id: 8, name: "a".into(), path: unc() });
+        lib.settings.default_background = Background::Image { path: unc() };
+
+        let n = lib.drop_non_local_media();
+        assert_eq!(n, 7);
+        let p = &lib.presentations[0];
+        assert_eq!(p.background, None);
+        assert_eq!(p.slides[0].background, None);
+        assert_eq!(p.slides[0].elements.len(), 1);
+        assert_eq!(p.slides[1].background, Some(Background::Image { path: local.into() }));
+        assert!(p.slides[1].elements.is_empty());
+        assert_eq!(lib.media[0].id, 7);
+        assert_eq!(lib.media[0].background, Background::NONE);
+        assert!(lib.audio[0].path.is_empty());
+        assert!(!matches!(lib.settings.default_background, Background::Image { .. }));
+        assert_eq!(lib.drop_non_local_media(), 0);
     }
 }

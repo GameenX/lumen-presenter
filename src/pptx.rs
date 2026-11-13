@@ -907,16 +907,37 @@ pub fn to_text_presentation(name: &str, deck: &Deck) -> Presentation {
     Presentation { name: name.to_owned(), kind: PresentationKind::Presentation, style: TextStyle { size: 72.0, ..TextStyle::default() }, slides, ..Default::default() }
 }
 
+/// A file name for the `n`-th picture that is always a single plain name inside
+/// the import folder. The zip path comes from the document, so it is never used
+/// as a path: only letters, digits, '-' and '_' of its last part are kept (any
+/// '/', '\\', ':', '..' or drive/UNC prefix is dropped), the number keeps names
+/// unique, and the extension must be one we read.
+fn media_file_name(n: usize, zip_path: &str) -> String {
+    let last = zip_path.rsplit(['/', '\\']).next().unwrap_or("");
+    let (stem, ext) = last.rsplit_once('.').unwrap_or((last, ""));
+    let ext = ext.to_ascii_lowercase();
+    let ext = if ["png", "jpg", "jpeg", "gif", "bmp", "webp"].contains(&ext.as_str()) { ext } else { "png".into() };
+    let safe: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+    let safe = if safe.is_empty() { "image".to_owned() } else { safe };
+    format!("{n:03}-{safe}.{ext}")
+}
+
 /// Save the deck's pictures to `dir`; returns zip path → saved file.
+/// Every file lands directly inside `dir`, whatever names the deck uses.
 pub fn save_media(deck: &Deck, dir: &Path) -> std::io::Result<HashMap<String, PathBuf>> {
     let mut out = HashMap::new();
     if deck.media.is_empty() {
         return Ok(out);
     }
     std::fs::create_dir_all(dir)?;
-    for (zip_path, bytes) in &deck.media {
-        let file = zip_path.rsplit('/').next().unwrap_or("image.png");
-        let dest = dir.join(file);
+    // Sorted so the numbering is the same on every import of the same deck.
+    let mut entries: Vec<(&String, &Vec<u8>)> = deck.media.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (n, (zip_path, bytes)) in entries.into_iter().enumerate() {
+        let dest = dir.join(media_file_name(n + 1, zip_path));
+        if dest.parent() != Some(dir) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "picture name leaves the import folder"));
+        }
         std::fs::write(&dest, bytes)?;
         out.insert(zip_path.clone(), dest);
     }
@@ -970,5 +991,61 @@ mod tests {
         let t = to_text_presentation("t", &deck);
         assert_eq!(t.slides.len(), 2);
         assert_eq!(t.slides[1].text, "Line one\nLine two");
+    }
+
+    #[test]
+    fn media_names_stay_plain() {
+        assert_eq!(media_file_name(1, "ppt/media/image1.png"), "001-image1.png");
+        assert_eq!(media_file_name(2, "ppt/media/..\\..\\escape.png"), "002-escape.png");
+        assert_eq!(media_file_name(3, "C:\\Users\\x\\Pictures\\a.JPG"), "003-a.jpg");
+        assert_eq!(media_file_name(4, "\\\\host\\share\\b.gif"), "004-b.gif");
+        assert_eq!(media_file_name(5, "ppt/media/x.png:stream.png"), "005-xpngstream.png");
+        assert_eq!(media_file_name(6, "ppt/media/..png"), "006-image.png");
+        assert_eq!(media_file_name(7, "ppt/media/evil.exe"), "007-evil.png");
+    }
+
+    /// A deck whose picture is named `..\..\escape.png` (and other escaping names)
+    /// must still save every picture inside the import folder.
+    #[test]
+    fn save_media_stays_in_folder() {
+        let root = std::env::temp_dir().join(format!("lumen_pptx_escape_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("a").join("b");
+
+        // Full route: rels target and zip entry name with backslashes.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let mut add = |name: &str, body: &[u8]| {
+                z.start_file(name, opt).unwrap();
+                z.write_all(body).unwrap();
+            };
+            add("ppt/presentation.xml", br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#);
+            add("ppt/_rels/presentation.xml.rels", br#"<Relationships><Relationship Id="rId2" Target="slides/slide1.xml"/></Relationships>"#);
+            add("ppt/slides/slide1.xml", br#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:cSld><p:spTree><p:pic><p:nvPicPr><p:cNvPr id="2" name="Pic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId9"/></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm></p:spPr></p:pic></p:spTree></p:cSld></p:sld>"#);
+            add("ppt/slides/_rels/slide1.xml.rels", br#"<Relationships><Relationship Id="rId9" Target="../media/..\..\escape.png"/></Relationships>"#);
+            add("ppt/media/..\\..\\escape.png", b"\x89PNG");
+            z.finish().unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("t.pptx");
+        std::fs::write(&path, buf.into_inner()).unwrap();
+        let mut deck = read_deck(&path, false).unwrap();
+        assert!(deck.media.contains_key("ppt/media/..\\..\\escape.png"), "fixture should reach save_media: {:?}", deck.media.keys());
+
+        // Direct route: drive-absolute and UNC names too (never touched: only the name is used).
+        deck.media.insert("C:\\Windows\\Temp\\lumen_abs.png".into(), b"x".to_vec());
+        deck.media.insert("\\\\127.0.0.1\\share\\lumen_unc.png".into(), b"x".to_vec());
+
+        let saved = save_media(&deck, &dir).unwrap();
+        assert_eq!(saved.len(), 3);
+        for p in saved.values() {
+            assert_eq!(p.parent(), Some(dir.as_path()), "{} escaped the import folder", p.display());
+            assert!(p.is_file());
+        }
+        assert!(!root.join("escape.png").exists());
+        assert!(!root.join("a").join("escape.png").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

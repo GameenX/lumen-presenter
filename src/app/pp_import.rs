@@ -266,6 +266,8 @@ impl PresenterApp {
         let replace = dupes == Dupes::Replace;
         let mut counts = [0usize; 6]; // presentations, playlists, themes, messages, timers, screens
         let mut first = None;
+        // Media pointing at network shares / URLs (not local files) is left out.
+        let mut dropped = 0usize;
         self.mutate("", |l| {
             let existing: HashMap<String, u64> = l.presentations.iter().map(|p| (p.name.to_lowercase(), p.id)).collect();
             // .pro file stem / name → presentation id (for playlists)
@@ -282,6 +284,7 @@ impl PresenterApp {
                         }
                     }
                     let mut m = pp::to_presentation(p, lib_name);
+                    dropped += m.drop_non_local_media();
                     let old = if replace { existing.get(&p.name.to_lowercase()).copied() } else { None };
                     m.id = old.unwrap_or_else(|| l.new_id());
                     for s in &mut m.slides {
@@ -336,6 +339,7 @@ impl PresenterApp {
                     continue;
                 }
                 let mut m = pp::theme_to_presentation(t);
+                dropped += m.drop_non_local_media();
                 let old = if replace { l.themes.iter().find(|x| x.name.eq_ignore_ascii_case(&t.name)).map(|x| x.id) } else { None };
                 m.id = old.unwrap_or_else(|| l.new_id());
                 for s in &mut m.slides {
@@ -390,7 +394,10 @@ impl PresenterApp {
             }
         }
         let labels = ["presentations", "playlists", "themes", "messages", "timers", "screens"];
-        let parts: Vec<String> = counts.iter().zip(labels).filter(|(n, _)| **n > 0).map(|(n, l)| format!("{n} {l}")).collect();
+        let mut parts: Vec<String> = counts.iter().zip(labels).filter(|(n, _)| **n > 0).map(|(n, l)| format!("{n} {l}")).collect();
+        if dropped > 0 {
+            parts.push(format!("{dropped} network/web media links left out"));
+        }
         if parts.is_empty() {
             self.notify("Nothing new to import from ProPresenter (everything was already here)");
         } else {

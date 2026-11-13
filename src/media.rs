@@ -193,6 +193,11 @@ fn play_loop(path: &str, slot: &Slot, wake: &dyn Fn()) -> Result<(), String> {
     use windows::core::{GUID, HSTRING};
 
     let err = |what: &str, e: windows::core::Error| format!("{what}: {}", e.message());
+    // Media Foundation would also stream web addresses (http://, rtsp://…);
+    // videos here are always files, so never let a stored path become a download.
+    if path.contains("://") {
+        return Err("cannot open video: web addresses are not supported".into());
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| err("Media Foundation", e))?;

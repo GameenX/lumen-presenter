@@ -1229,19 +1229,39 @@ pub fn to_presentation(p: &PpPresentation, library: &str) -> Presentation {
 
 /// Media saved with an absolute path from another computer (or a moved folder) is
 /// looked up next to the theme file using its relative path ("Assets/…").
+///
+/// The document's paths are never touched unless they are on a local drive
+/// (checking a `\\host\share` path would already connect to that host), the
+/// relative path must stay inside `dir`, and media that still points off this
+/// computer is dropped.
 pub fn resolve_theme_media(t: &mut PpTheme, dir: &Path) {
     for s in &mut t.slides {
         for h in std::iter::once(&mut s.hit).chain(s.shapes.iter_mut()) {
             let Some(m) = h.el.media.as_mut() else { continue };
-            if Path::new(&m.path).is_file() {
+            if crate::model::is_local_media_path(&m.path) && Path::new(&m.path).is_file() {
                 continue;
             }
-            let local = m.relative.as_deref().map(|r| dir.join(r)).or_else(|| Path::new(&m.path.replace('\\', "/")).file_name().map(|n| dir.join("Assets").join(n)));
+            let local = m
+                .relative
+                .as_deref()
+                .and_then(|r| plain_relative(r).then(|| dir.join(r.replace('\\', "/"))))
+                .or_else(|| Path::new(&m.path.replace('\\', "/")).file_name().map(|n| dir.join("Assets").join(n)));
             if let Some(p) = local.filter(|p| p.is_file()) {
                 m.path = p.to_string_lossy().into_owned();
             }
+            if !crate::model::is_local_media_path(&m.path) {
+                h.el.media = None;
+            }
         }
     }
+}
+
+/// A relative path made only of ordinary names ("Assets/bg.jpg"): no drive,
+/// root, share or "..", so joining it to a folder stays inside that folder.
+fn plain_relative(r: &str) -> bool {
+    use std::path::Component;
+    let r = r.replace('\\', "/");
+    !r.is_empty() && Path::new(&r).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 fn media_background(m: &PpMedia) -> Background {
@@ -1624,5 +1644,67 @@ pub mod tests {
         assert_eq!(s.config.timers, vec![("Cuenta regresiva".to_string(), Some(300))]);
         assert_eq!(s.config.screens, vec![("Proyector".to_string(), [1920, 1080])]);
         assert!(s.problems.is_empty(), "{:?}", s.problems);
+    }
+}
+
+#[cfg(test)]
+mod media_path_tests {
+    use super::*;
+
+    fn theme_with(path: &str, relative: Option<&str>) -> PpTheme {
+        let el = ElementProps { media: Some(PpMedia { path: path.into(), relative: relative.map(Into::into), video: false }), ..Default::default() };
+        let hit = TextHit { rtf: RtfText::default(), bounds: None, el };
+        PpTheme { name: "t".into(), slides: vec![PpThemeSlide { label: "s".into(), hit, background: None, shapes: Vec::new() }] }
+    }
+
+    fn media(t: &PpTheme) -> Option<&PpMedia> {
+        t.slides[0].hit.el.media.as_ref()
+    }
+
+    /// Network-share and "../" media from a shared theme are dropped (never
+    /// joined or checked); plain relative media next to the theme still works.
+    #[test]
+    fn theme_media_stays_local() {
+        let root = std::env::temp_dir().join(format!("lumen_pp_media_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Themes");
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        std::fs::write(dir.join("Assets").join("bg.jpg"), b"x").unwrap();
+        std::fs::write(root.join("outside.jpg"), b"x").unwrap();
+
+        // Relative "Assets/bg.jpg" next to the theme: resolved.
+        let mut t = theme_with("/Users/someone/Assets/bg.jpg", Some("Assets/bg.jpg"));
+        resolve_theme_media(&mut t, &dir);
+        assert_eq!(media(&t).map(|m| Path::new(&m.path).to_path_buf()), Some(dir.join("Assets/bg.jpg")));
+
+        // "..\outside.jpg" may not leave the theme folder: dropped.
+        let mut t = theme_with("/Users/someone/outside.jpg", Some(r"..\outside.jpg"));
+        resolve_theme_media(&mut t, &dir);
+        assert!(media(&t).is_none());
+
+        // UNC path and UNC relative value: dropped. (With a non-routable name and
+        // no matching file in Assets, nothing is found locally either way.)
+        let mut t = theme_with(r"\\lumen-test.invalid\share\nothere.jpg", Some(r"\\lumen-test.invalid\share\nothere.jpg"));
+        resolve_theme_media(&mut t, &dir);
+        assert!(media(&t).is_none());
+
+        // Web address: dropped.
+        let mut t = theme_with("http://lumen-test.invalid/nothere.jpg", None);
+        resolve_theme_media(&mut t, &dir);
+        assert!(media(&t).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_relative_only() {
+        assert!(plain_relative("Assets/bg.jpg"));
+        assert!(plain_relative(r"Assets\bg.jpg"));
+        assert!(!plain_relative("../bg.jpg"));
+        assert!(!plain_relative(r"Assets\..\..\bg.jpg"));
+        assert!(!plain_relative(r"\\host\share\bg.jpg"));
+        assert!(!plain_relative(r"C:\bg.jpg"));
+        assert!(!plain_relative("/abs/bg.jpg"));
+        assert!(!plain_relative(""));
     }
 }

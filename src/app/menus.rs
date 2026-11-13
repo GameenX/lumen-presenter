@@ -769,16 +769,25 @@ impl PresenterApp {
                 return;
             }
         };
+        // A backup can come from anyone: media that points at a network share or
+        // a web address would make this computer connect there (and send the
+        // Windows sign-in hash) as soon as it is shown, so it is left out.
+        let dropped = backup.drop_non_local_media();
         let summary = format!(
             "{} presentations, {} playlists, {} themes",
             backup.presentations.len(),
             backup.playlists.len(),
             backup.themes.len()
         );
+        let dropped_note = if dropped > 0 {
+            format!("\n\n{dropped} media link(s) to network shares or web addresses will be left out.")
+        } else {
+            String::new()
+        };
         let answer = rfd::MessageDialog::new()
             .set_title("Import library backup")
             .set_description(format!(
-                "The backup holds {summary}.\n\nReplace the library on this computer with it?\n(Screens and looks of this computer are kept. Ctrl+Z undoes the import.)"
+                "The backup holds {summary}.{dropped_note}\n\nReplace the library on this computer with it?\n(Screens and looks of this computer are kept. Ctrl+Z undoes the import.)"
             ))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
